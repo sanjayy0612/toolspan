@@ -15,13 +15,14 @@ from mcp.types import CallToolResult, ListToolsResult, Tool
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
-from toolspan.approval import Approver, describe
+from toolspan.approval import ApprovalLog, Approver, describe
 from toolspan.limits import Limits
 
 logger = logging.getLogger(__name__)
 MAX_REJECTION = 1000
 CALL_TIMEOUT = 20
 OUTCOME_UNKNOWN = "The action may or may not have happened. Check before trying again."
+UNRECORDED = "The approval log could not be written. The call was not run."
 MAX_OUTLINE = 2000
 OUTLINE_DEPTH = 4
 OUTLINE_NODES = 1000  # Bounds the work on wide recursive schemas.
@@ -86,6 +87,7 @@ class Gateway:
         allowlists: Mapping[str, frozenset[str]],
         limits: Limits | None = None,
         ask_tools: Mapping[str, frozenset[str]] | None = None,
+        approval_log: ApprovalLog | None = None,
     ) -> None:
         ask_tools = ask_tools or {}
         self.sessions = sessions
@@ -96,6 +98,7 @@ class Gateway:
             f"{name}/{tool}" for name, tools in ask_tools.items() for tool in tools
         )
         self.limits = limits or Limits()
+        self.approval_log = approval_log
         self.catalog: dict[str, Tool] = {}
         self.slots = {name: asyncio.Semaphore(4) for name in sessions}
 
@@ -179,12 +182,57 @@ class Gateway:
         if tool_id in self.needs_approval:
             # What runs must be what the person saw.
             arguments = copy.deepcopy(arguments)
+            return await self._act(tool_id, arguments, max_result_bytes, approve, hold)
+        return await self._call(tool_id, tool, arguments, max_result_bytes)
+
+    async def _act(
+        self,
+        tool_id: str,
+        arguments: dict,
+        max_result_bytes: int,
+        approve: Approver | None,
+        hold: AbstractAsyncContextManager | None,
+    ) -> dict:
+        """Ask, run and record one action. An action that cannot be recorded does not run."""
+        log = self.approval_log
+        try:
+            request = log.start(tool_id, arguments) if log else ""
+        except OSError:
+            raise GatewayError(UNRECORDED) from None
+
+        def note(event: str, reason: str = "") -> None:
+            """Record what already happened. A failure here must not hide the real outcome."""
+            try:
+                if log:
+                    log.write(request, event, **({"reason": reason} if reason else {}))
+            except OSError as exc:
+                logger.warning("Approval log entry was lost: %s", type(exc).__name__)
+
+        # What the log says if this call ends early, at each stage.
+        stage = "refused"
+        try:
             async with hold or nullcontext():
                 await self._ask(tool_id, arguments, approve)
+            stage = "not_run"
+            try:
+                if log:
+                    log.write(request, "approved")
+            except OSError:
+                raise GatewayError(UNRECORDED) from None
             # The connection or the tool may have changed in the meantime.
             await self.prepare([tool_id])
             tool = self._check(tool_id, arguments)
-        return await self._call(tool_id, tool, arguments, max_result_bytes)
+            stage = "error"
+            result = await self._call(tool_id, tool, arguments, max_result_bytes)
+        except GatewayError as exc:
+            note(stage, str(exc))
+            raise
+        except asyncio.CancelledError:
+            unknown = f" {OUTCOME_UNKNOWN}" if stage == "error" else ""
+            note(stage, f"The request was cancelled.{unknown}")
+            raise
+        note("rejected" if result.get("isError") else "succeeded")
+        return result
 
     def _check(self, tool_id: str, arguments: dict) -> Tool:
         tool = self.catalog.get(tool_id)

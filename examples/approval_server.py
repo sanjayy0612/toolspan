@@ -11,6 +11,7 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 
+from toolspan.approval import ApprovalLog
 from toolspan.gateway import Gateway
 from toolspan.limits import Limits
 from toolspan.server import build_server
@@ -48,12 +49,18 @@ def fake_github(journal: Path) -> FastMCP:
     return server
 
 
-def demo_server(journal: Path, limits: Limits | None = None) -> FastMCP:
+def demo_server(
+    journal: Path, limits: Limits | None = None, approval_log: ApprovalLog | None = None
+) -> FastMCP:
     @asynccontextmanager
     async def connect(_config_path):
         async with create_connected_server_and_client_session(fake_github(journal)) as session:
             gateway = Gateway(
-                {"github": session}, {"github": READ_TOOLS}, limits, {"github": ASK_TOOLS}
+                {"github": session},
+                {"github": READ_TOOLS},
+                limits,
+                {"github": ASK_TOOLS},
+                approval_log,
             )
             await gateway.discover()
             yield gateway
@@ -64,4 +71,7 @@ def demo_server(journal: Path, limits: Limits | None = None) -> FastMCP:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--journal", type=Path, required=True)
-    demo_server(parser.parse_args().journal).run(transport="stdio")
+    parser.add_argument("--approval-log", type=Path)
+    options = parser.parse_args()
+    log = ApprovalLog(options.approval_log) if options.approval_log else None
+    demo_server(options.journal, approval_log=log).run(transport="stdio")

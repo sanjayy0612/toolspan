@@ -98,7 +98,31 @@ workflow, because both pass through the same check.
   error says that the action may have happened. If a run fails after an approved
   action, the error lists the actions it had started.
 
-Limits of this control:
+### Approval log
+
+Set `approval_log` to a file path to append one JSON line per event. Embedded
+hosts pass `approval_log=ApprovalLog(path)`. It is off by default, because it
+stores the arguments, which can contain private data. New files are readable
+only by their owner. Lines with the same `request` value belong together.
+
+| Event | Meaning |
+| --- | --- |
+| `asked` | A script or agent requested this tool with these arguments. |
+| `refused` | It did not run. `reason` says why, such as a no or a timeout. |
+| `approved` | The host returned a yes. Written before the action is sent. |
+| `not_run` | It was approved, but could not be sent. |
+| `succeeded` | The upstream reported success. |
+| `rejected` | The upstream returned an error. |
+| `error` | No usable result. `reason` says whether the action may have happened. |
+
+If a request or a yes cannot be recorded, the action does not run. A request
+whose last event is `approved` was interrupted, so check the upstream. The log
+shows the host's answer, not who gave it. It is a plain file that anything running
+as you can edit, so it is not tamper-proof. It is never rotated, and reads are not
+recorded.
+
+### Limits of approval
+
 
 - It covers only calls that pass through Toolspan. An agent with a shell or
   another connection to the same service can bypass it.

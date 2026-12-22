@@ -4,7 +4,7 @@ import argparse
 import logging
 import re
 import tomllib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing, nullcontext
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
@@ -14,7 +14,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ClientCapabilities, ElicitationCapability
 from pydantic import Field
 
-from toolspan.approval import Approver, describe
+from toolspan.approval import ApprovalLog, Approver, describe
 from toolspan.connectors import ConnectorConfig, open_connectors
 from toolspan.gateway import GatewayError, rejection_message
 from toolspan.limits import Limits
@@ -42,6 +42,8 @@ def load_connectors(config_path: Path) -> list[ConnectorConfig]:
             raise ValueError("ask_tools must be a list of upstream tool names.")
         if set(names) & set(actions):
             raise ValueError("A tool cannot be in both read_tools and ask_tools.")
+        if "approval_log" in config:  # TOML puts a key written below a table inside that table.
+            raise ValueError("approval_log must come before the first [table].")
         token_env = config.get("token_env")
         if token_env is not None and not isinstance(token_env, str):
             raise ValueError("token_env must name an environment variable.")
@@ -61,11 +63,25 @@ def load_limits(config_path: Path) -> Limits:
         return Limits.from_config(tomllib.load(config_file).get("limits", {}))
 
 
+def load_approval_log(config_path: Path) -> Path | None:
+    """Return the log's path. A relative path starts at the configuration file's folder."""
+    with config_path.open("rb") as config_file:
+        path = tomllib.load(config_file).get("approval_log")
+    if path is None:
+        return None
+    if not isinstance(path, str) or not path:
+        raise ValueError("approval_log must be a file path.")
+    return config_path.parent / Path(path).expanduser()
+
+
 @asynccontextmanager
 async def connect_gateway(config_path: Path):
     limits = load_limits(config_path)
-    async with open_connectors(load_connectors(config_path), limits) as gateway:
-        yield gateway
+    connectors = load_connectors(config_path)
+    path = load_approval_log(config_path)
+    with closing(ApprovalLog(path)) if path else nullcontext() as log:
+        async with open_connectors(connectors, limits, log) as gateway:
+            yield gateway
 
 
 def quiet_sdk_logs() -> None:

@@ -1,3 +1,7 @@
+# Optional. Keep a history of each approval request, the answer, and the outcome. It includes
+# the arguments, so keep the file private. This line must stay above the first [table].
+# approval_log = "approvals.jsonl"
+
 [connectors.github]
 url = "https://api.githubcopilot.com/mcp/"
 token_env = "TOOLSPAN_GITHUB_TOKEN"
