@@ -2,18 +2,19 @@
 
 import asyncio
 import json
+import logging
 import re
 from collections.abc import Mapping
 from typing import Protocol
 
-import httpx
-from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from jsonschema import validators
 from jsonschema.exceptions import SchemaError
-from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, ListToolsResult, Tool
 from referencing import Registry
 from referencing.exceptions import Unresolvable
+
+logger = logging.getLogger(__name__)
+MAX_REJECTION = 1000
 
 
 class ToolConnection(Protocol):
@@ -23,6 +24,17 @@ class ToolConnection(Protocol):
 
 class GatewayError(Exception):
     """A bounded error suitable for display to the MCP host."""
+
+
+def rejection_message(result: dict) -> str:
+    """Label and bound the untrusted text of an upstream tool error."""
+    parts = [item["text"] for item in result.get("content", []) if item.get("type") == "text"]
+    text = "\n".join(parts).strip()
+    if not text:
+        return "The upstream tool rejected the request."
+    if len(text) > MAX_REJECTION:
+        text = text[:MAX_REJECTION] + "..."
+    return f"The upstream tool rejected the request: {text}"
 
 
 class Gateway:
@@ -71,6 +83,7 @@ class Gateway:
                 "id": tool_id,
                 "description": (tool.description or "")[:1500],
                 "input_schema": tool.inputSchema,
+                **({"output_schema": tool.outputSchema} if tool.outputSchema else {}),
             }
             for _, tool_id, tool in sorted(matches)[:limit]
         ]
@@ -98,14 +111,11 @@ class Gateway:
                 result = await self.sessions[connector].call_tool(tool.name, arguments)
         except TimeoutError:
             raise GatewayError("The upstream call timed out.") from None
-        except (
-            McpError,
-            httpx.HTTPError,
-            OSError,
-            BrokenResourceError,
-            ClosedResourceError,
-            EndOfStream,
-        ):
+        except GatewayError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # SDK and host exceptions can carry response data or endpoints. Log only the type.
+            logger.warning("Upstream call to %s failed: %s", tool_id, type(exc).__name__)
             raise GatewayError("The upstream call failed.") from None
 
         payload = result.model_dump(mode="json", by_alias=True, exclude_none=True)

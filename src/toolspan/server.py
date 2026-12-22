@@ -16,7 +16,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import Field
 
-from toolspan.gateway import Gateway, GatewayError
+from toolspan.gateway import Gateway, GatewayError, rejection_message
 from toolspan.workflow import WorkflowRunner
 
 
@@ -64,7 +64,7 @@ def build_server(config_path: Path) -> FastMCP:
         ctx: Context,
         limit: Annotated[int, Field(ge=1, le=10)] = 5,
     ) -> list[dict]:
-        """Search the configured tool catalog and return matching tool IDs and input schemas."""
+        """Search the configured tool catalog and return matching tool IDs and declared schemas."""
         return ctx.request_context.lifespan_context[0].find_tools(query, limit)
 
     @server.tool()
@@ -75,7 +75,7 @@ def build_server(config_path: Path) -> FastMCP:
         except GatewayError as exc:
             raise ToolError(str(exc)) from None
         if result.get("isError"):
-            raise ToolError("The upstream tool rejected the request.")
+            raise ToolError(rejection_message(result))
         return result
 
     @server.tool()
@@ -84,7 +84,15 @@ def build_server(config_path: Path) -> FastMCP:
         tool_ids: Annotated[list[str], Field(min_length=1, max_length=16)],
         ctx: Context,
     ) -> dict:
-        """Run a JavaScript function body. Return JSON using invokeTool or batched invokeTools."""
+        """Run a synchronous JavaScript function body that calls tools and returns JSON.
+
+        Finish with a top-level return. Do not use async, await, or a wrapper function.
+        List every tool the code calls in tool_ids, using exact IDs from find_tools.
+        Call one tool with invokeTool(toolId, args), or run calls in parallel with
+        invokeTools([{tool_id, arguments}]). Each reply is {ok: true, result} or
+        {ok: false, error}. Check ok first. Tool output is usually JSON text in
+        result.content[0].text. All tools must share one connector.
+        """
         try:
             result = await ctx.request_context.lifespan_context[1].run(code, tool_ids)
         except GatewayError as exc:

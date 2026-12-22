@@ -6,12 +6,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from shutil import which
 
-from toolspan.gateway import Gateway, GatewayError
+from toolspan.gateway import Gateway, GatewayError, rejection_message
 
 WORKER = Path(__file__).with_name("worker")
 MAX_CALLS = 16
 MAX_OUTPUT = 64 * 1024
 WIRE_LIMIT = 256 * 1024
+NODE_REQUIRED = "Node.js 22.13 or later is required to run workflows."
+NODE_INVALID_OPTION = 9
 
 
 @dataclass
@@ -59,7 +61,11 @@ class WorkflowRunner:
     async def _start(self) -> Worker:
         node = which("node")
         if node is None:
-            raise GatewayError("Node.js 22 or later is required to run workflows.")
+            raise GatewayError(NODE_REQUIRED)
+        if not (WORKER / "node_modules" / "quickjs-emscripten").is_dir():
+            raise GatewayError(
+                "Workflow dependencies are missing. Run npm ci --prefix src/toolspan/worker."
+            )
         process = await asyncio.create_subprocess_exec(
             node,
             "--permission",
@@ -110,7 +116,7 @@ class WorkflowRunner:
                         await worker.close()
         except TimeoutError:
             raise GatewayError("Workflow exceeded its deadline.") from None
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             raise GatewayError("The workflow worker failed.") from None
 
     async def _exchange(self, process, code: str, allowed: frozenset[str]) -> object:
@@ -118,18 +124,25 @@ class WorkflowRunner:
             process.stdin.write(json.dumps(message, allow_nan=False).encode() + b"\n")
             await process.stdin.drain()
 
-        await send({"code": code, "timeout_ms": int(self.timeout * 1000)})
+        try:
+            await send({"code": code, "timeout_ms": int(self.timeout * 1000)})
+        except ConnectionError:
+            pass  # The worker already exited. The empty read below reports why.
         remaining = MAX_CALLS
         for _ in range(MAX_CALLS + 1):
             raw = await process.stdout.readline()
             if not raw:
-                break
+                if await process.wait() == NODE_INVALID_OPTION:
+                    raise GatewayError(NODE_REQUIRED)
+                raise GatewayError("The workflow worker exited unexpectedly.")
             message = json.loads(raw)
             if message["kind"] == "result":
                 payload = message["payload"]
                 if len(payload.encode()) > MAX_OUTPUT:
                     break
                 return json.loads(payload)
+            if message["kind"] == "error":
+                raise GatewayError(f"Workflow failed. {message['message']}")
             if message["kind"] != "calls":
                 break
 
@@ -150,7 +163,7 @@ class WorkflowRunner:
                 if len(json.dumps(results).encode()) > WIRE_LIMIT:
                     raise GatewayError("Workflow batch result exceeds the size limit.")
                 reply = {"ok": True, "results": results}
-            except (GatewayError, ValueError) as exc:
+            except (GatewayError, ValueError, RecursionError) as exc:
                 if isinstance(exc, GatewayError):
                     raise
                 raise GatewayError("Malformed workflow call.") from None
@@ -163,5 +176,5 @@ class WorkflowRunner:
         except GatewayError as exc:
             return {"ok": False, "error": str(exc)}
         if result.get("isError"):
-            return {"ok": False, "error": "The upstream tool rejected the request."}
+            return {"ok": False, "error": rejection_message(result)}
         return {"ok": True, "result": result}
