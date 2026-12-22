@@ -17,13 +17,16 @@ from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import Field
 
 from toolspan.gateway import Gateway, GatewayError, rejection_message
+from toolspan.limits import Limits
 from toolspan.workflow import WorkflowRunner
 
 
 @asynccontextmanager
 async def connect_gateway(config_path: Path):
     with config_path.open("rb") as config_file:
-        connectors = tomllib.load(config_file)["connectors"]
+        document = tomllib.load(config_file)
+    connectors = document["connectors"]
+    limits = Limits.from_config(document.get("limits", {}))
     async with AsyncExitStack() as stack:
         sessions, allowlists = {}, {}
         for name, config in connectors.items():
@@ -45,7 +48,7 @@ async def connect_gateway(config_path: Path):
             sessions[name] = await stack.enter_async_context(ClientSession(read, write))
             await sessions[name].initialize()
             allowlists[name] = frozenset(names)
-        gateway = Gateway(sessions, allowlists)
+        gateway = Gateway(sessions, allowlists, limits)
         await gateway.discover()
         yield gateway
 

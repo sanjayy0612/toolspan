@@ -13,6 +13,8 @@ from mcp.types import CallToolResult, ListToolsResult, Tool
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
+from toolspan.limits import Limits
+
 logger = logging.getLogger(__name__)
 MAX_REJECTION = 1000
 
@@ -42,9 +44,11 @@ class Gateway:
         self,
         sessions: Mapping[str, ToolConnection],
         allowlists: Mapping[str, frozenset[str]],
+        limits: Limits | None = None,
     ) -> None:
         self.sessions = sessions
         self.allowlists = allowlists
+        self.limits = limits or Limits()
         self.catalog: dict[str, Tool] = {}
         self.slots = {name: asyncio.Semaphore(4) for name in sessions}
 
@@ -88,7 +92,12 @@ class Gateway:
             for _, tool_id, tool in sorted(matches)[:limit]
         ]
 
-    async def invoke_tool(self, tool_id: str, arguments: dict) -> dict:
+    async def invoke_tool(
+        self, tool_id: str, arguments: dict, *, max_result_bytes: int | None = None
+    ) -> dict:
+        """Call one allowlisted tool. The result limit defaults to what the model may receive."""
+        if max_result_bytes is None:
+            max_result_bytes = self.limits.result_bytes
         tool = self.catalog.get(tool_id)
         if tool is None:
             raise GatewayError("Tool is unavailable or outside the configured allowlist.")
@@ -119,6 +128,6 @@ class Gateway:
             raise GatewayError("The upstream call failed.") from None
 
         payload = result.model_dump(mode="json", by_alias=True, exclude_none=True)
-        if len(json.dumps(payload).encode()) > 64 * 1024:
+        if len(json.dumps(payload).encode()) > max_result_bytes:
             raise GatewayError("The upstream result exceeds the configured size limit.")
         return payload
