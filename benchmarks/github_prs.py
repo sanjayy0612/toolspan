@@ -107,12 +107,16 @@ async def direct(gateway: Gateway, query: dict):
     return [row for row in rows if row["failing_checks"]], incoming_bytes, len(prs) + 1
 
 
-async def compare(gateway: Gateway, args) -> None:
-    query = {"owner": args.owner, "repo": args.repo, "state": "open", "perPage": args.prs}
-    code = (
+def workflow_code(query: dict) -> str:
+    return (
         f"const query = {json.dumps(query)}, listId = {json.dumps(LIST)}, "
         f"checkId = {json.dumps(CHECK)}, failures = {json.dumps(FAILURES)};\n" + SCRIPT
     )
+
+
+async def compare(gateway: Gateway, args) -> None:
+    query = {"owner": args.owner, "repo": args.repo, "state": "open", "perPage": args.prs}
+    code = workflow_code(query)
     modes = ("direct", "cold_workflow", "warm_workflow")
     schedules = tuple(permutations(modes))
     # Across each six rounds, every mode leads, follows, and finishes twice.

@@ -4,16 +4,21 @@ import asyncio
 import json
 import re
 from collections.abc import Mapping
+from typing import Protocol
 
 import httpx
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from jsonschema import validators
 from jsonschema.exceptions import SchemaError
-from mcp import ClientSession
 from mcp.shared.exceptions import McpError
-from mcp.types import Tool
+from mcp.types import CallToolResult, ListToolsResult, Tool
 from referencing import Registry
 from referencing.exceptions import Unresolvable
+
+
+class ToolConnection(Protocol):
+    async def list_tools(self, cursor: str | None = None) -> ListToolsResult: ...
+    async def call_tool(self, name: str, arguments: dict) -> CallToolResult: ...
 
 
 class GatewayError(Exception):
@@ -23,7 +28,7 @@ class GatewayError(Exception):
 class Gateway:
     def __init__(
         self,
-        sessions: Mapping[str, ClientSession],
+        sessions: Mapping[str, ToolConnection],
         allowlists: Mapping[str, frozenset[str]],
     ) -> None:
         self.sessions = sessions
