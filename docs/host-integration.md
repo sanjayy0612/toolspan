@@ -69,14 +69,14 @@ retries, system prompts, and provider-specific overhead.
 
 | Task on the pinned fixture | Narrow native direct | Discovery + direct | Discovery + workflow |
 | --- | ---: | ---: | ---: |
-| Single check lookup | 6,866 | 14,671 | 11,302 |
-| PR scan, four PRs | 19,702 | 44,688 | 6,174 |
+| Single check lookup | 6,866 | 9,569 | 9,696 |
+| PR scan, four PRs | 19,702 | 23,536 | 5,331 |
 
-On this surface the PR scan replay used about 69% fewer tokens than the narrow
-direct baseline, and the single lookup used about 1.6 times as many. The
-`find_tools` reply, about 1,820 tokens, is resent on every later turn. It lists
-the field names of a declared output schema. Sending GitHub's full schema for
-`pull_request_read` instead raised the reply to 5,882 tokens and cut the scan's
+On this surface the PR scan replay used about 73% fewer tokens than the narrow
+direct baseline, and the single lookup used about 1.4 times as many. The
+`find_tools` reply, about 1,320 tokens, is resent on every later turn. It lists
+the field names of a declared output schema. In an earlier version,
+sending GitHub's full schema for `pull_request_read` instead raised the reply to 5,882 tokens and cut the scan's
 saving to about 13%.
 
 ### Earlier replay with abbreviated definitions
@@ -193,6 +193,26 @@ tried to return more than 64 KiB and the model corrected it on the next call. In
 pair 1 it read a field that did not exist, and the model then used seven tool
 calls. The network was unstable during these runs, so do not compare the wall
 times.
+
+### After reducing retries and reply size
+
+Recorded on 2026-12-22 with `gpt-6-luna`, low effort, on the same pinned fixture.
+Only the Toolspan arm ran, eight times per version. Runs went in parallel.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Correct answers | 6 of 8 | 8 of 8 |
+| Runs with a failed script | 7 | 2 |
+| Median total tokens | 12,097 | 5,328 |
+| Token range | 6,092 to 35,194 | 5,288 to 7,975 |
+
+Most failures were scripts that returned whole replies and passed the 64 KiB limit.
+The tool description now asks for one script that returns only what the answer needs.
+Scripts read parsed output from `reply.data`, and a failed script's error names the
+fields it received and the calls that failed. Replies are compact JSON. An
+intermediate version without that request for one filtered script got 7 of 8 correct
+with a median of 9,988. The wording was tuned on this task, so other tasks may
+improve less.
 
 ### Earlier results with a hinted, single-tool surface
 

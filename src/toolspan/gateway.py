@@ -25,6 +25,7 @@ OUTCOME_UNKNOWN = "The action may or may not have happened. Check before trying 
 UNRECORDED = "The approval log could not be written. The call was not run."
 MAX_OUTLINE = 2000
 OUTLINE_DEPTH = 4
+OUTLINE_REPEAT = 60  # Longer objects are spelled out once and then referred to.
 OUTLINE_NODES = 1000  # Bounds the work on wide recursive schemas.
 
 
@@ -52,6 +53,15 @@ def outline(schema: dict) -> str:
     """List an output schema's field names. Full schemas can cost thousands of tokens."""
 
     visited = 0
+    spelled: dict[str, list] = {}
+
+    def named(name: str, node: object, depth: int) -> str:
+        if any(node == earlier for earlier in spelled.get(name, [])):
+            return name + "{same as above}"
+        text = walk(node, depth)
+        if len(text) > OUTLINE_REPEAT:
+            spelled.setdefault(name, []).append(node)
+        return name + text
 
     def walk(node: object, depth: int) -> str:
         nonlocal visited
@@ -70,7 +80,7 @@ def outline(schema: dict) -> str:
                 options = dict.fromkeys(walk(option, depth) for option in node[union])
                 return " | ".join(option for option in options if option)
         if isinstance(fields := node.get("properties"), dict):
-            names = (name + walk(field, depth + 1) for name, field in fields.items())
+            names = (named(name, field, depth + 1) for name, field in fields.items())
             return "{" + ", ".join(names) + "}"
         if "items" in node:
             return f"[{walk(node['items'], depth + 1)}]"

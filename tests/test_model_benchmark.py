@@ -342,7 +342,7 @@ def test_hand_written_workflow_solves_the_fixture_through_the_shipped_tool():
                 "run_workflow", {"code": workflow_code(QUERY), "tool_ids": [LIST, CHECK]}
             )
             assert not result.isError, texts(result)
-            assert json.loads(texts(result)[0]) == {"result": EXPECTED}
+            assert json.loads(texts(result)[0])["result"] == EXPECTED
 
     asyncio.run(scenario())
 

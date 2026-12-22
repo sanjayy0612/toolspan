@@ -130,7 +130,8 @@ failing checks using Toolspan. For a simple lookup, use `invoke_tool`. For a
 scan, list the PRs inside `run_workflow`, batch their check-run calls, and
 return only failures. In the JavaScript body, use `invokeTool(toolId, args)`
 for one call and `invokeTools([{ tool_id, arguments }])` for parallel calls.
-Each reply is `{ok: true, result}` or `{ok: false, error}`.
+Each reply is `{ok: true, data}` or `{ok: false, error}`, where `data` is the
+tool's parsed output. The raw MCP result stays available as `result`.
 
 ## Ask before actions
 
@@ -192,6 +193,10 @@ failed and it inspected the data call by call. Four pairs on one task cannot
 show a general rate, a billing saving, or a latency advantage.
 [Method and every run](docs/host-integration.md#codex-model-benchmark)
 
+Those runs predate shorter replies and clearer script guidance. In eight later
+Toolspan-only runs on the same task, the median fell to **5,328 tokens**, with a
+range of 5,288 to 7,975. [Before and after](docs/host-integration.md#after-reducing-retries-and-reply-size)
+
 ### Worker overhead without a model
 
 | Workload | Paired rounds | Direct p50 / p95 | Cold p50 / p95 | Warm p50 / p95 |
@@ -212,8 +217,8 @@ native baseline that exposes only the two tools the task needs.
 
 | Task on the pinned fixture | Direct tools | Toolspan |
 | --- | ---: | ---: |
-| Scan four PRs for failing checks | 19,702 | 6,174 |
-| Look up one PR's checks | 6,866 | 11,302 |
+| Scan four PRs for failing checks | 19,702 | 5,331 |
+| Look up one PR's checks | 6,866 | 9,696 |
 
 These estimates omit system prompts, reasoning, retries, and caching.
 [Replay method](docs/host-integration.md#token-estimate)

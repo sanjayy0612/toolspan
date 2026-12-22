@@ -170,7 +170,7 @@ def test_run_workflow_description_states_the_contract(tmp_path):
         "invokeTools",
         "ok",
         "error",
-        "content[0].text",
+        "data",
     ):
         assert phrase in description
 
