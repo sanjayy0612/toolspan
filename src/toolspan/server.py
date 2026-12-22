@@ -195,15 +195,17 @@ def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
         invokeTools([{tool_id, arguments}]). Each reply is {ok: true, result} or
         {ok: false, error}. Check ok first. Tool output is usually JSON text in
         result.content[0].text. All tools must share one connector.
+        The response includes the script result and a report of tool call outcomes.
         A call that needs approval pauses the code until a person answers, then continues.
         """
         try:
             gateway, runner = ctx.request_context.lifespan_context
             await identify(ctx, gateway.approval_log)
-            result = await runner.run(code, tool_ids, approve=approver(ctx))
+            return await runner.run(
+                code, tool_ids, approve=approver(ctx), include_call_report=True
+            )
         except GatewayError as exc:
             raise ToolError(str(exc)) from None
-        return {"result": result}
 
     return server
 

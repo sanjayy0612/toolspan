@@ -154,7 +154,12 @@ class WorkflowRunner:
             self.slots.release()
 
     async def run(
-        self, code: str, tool_ids: list[str], *, approve: Approver | None = None
+        self,
+        code: str,
+        tool_ids: list[str],
+        *,
+        approve: Approver | None = None,
+        include_call_report: bool = False,
     ) -> object:
         if not 1 <= len(code.encode()) <= 16 * 1024:
             raise GatewayError("Workflow code must be between 1 byte and 16 KiB.")
@@ -165,6 +170,7 @@ class WorkflowRunner:
         if len({tool_id.split("/", 1)[0] for tool_id in allowed}) != 1:
             raise GatewayError("A workflow may use one connector.")
         approvals = None
+        call_report = {"attempted": 0, "succeeded": 0, "failed": 0, "failures": []}
         try:
             async with (
                 self._slot(),
@@ -175,7 +181,9 @@ class WorkflowRunner:
                 worker = await self._lease()
                 reusable = False
                 try:
-                    result = await self._exchange(worker.process, code, allowed, approvals)
+                    result = await self._exchange(
+                        worker.process, code, allowed, approvals, call_report
+                    )
                     worker.completed_runs += 1
                     reusable = (
                         self._active
@@ -183,6 +191,8 @@ class WorkflowRunner:
                         and worker.completed_runs < self.max_runs_per_worker
                         and worker.process.returncode is None
                     )
+                    if include_call_report:
+                        return {"result": result, "call_report": call_report}
                     return result
                 finally:
                     if reusable:
@@ -204,7 +214,12 @@ class WorkflowRunner:
         raise GatewayError(error)
 
     async def _exchange(
-        self, process, code: str, allowed: frozenset[str], approvals: Approvals | None
+        self,
+        process,
+        code: str,
+        allowed: frozenset[str],
+        approvals: Approvals | None,
+        call_report: dict,
     ) -> object:
         async def send(line: str) -> None:
             process.stdin.write(line.encode() + b"\n")
@@ -261,7 +276,17 @@ class WorkflowRunner:
                 continue
             remaining -= len(calls)
             replies = await asyncio.gather(*(self._invoke(call, approvals) for call in calls))
-            await send(f'{{"ok": true, "results": [{", ".join(self._fit(replies))}]}}')
+            fitted = self._fit(replies)
+            call_report["attempted"] += len(calls)
+            for call, outcome in zip(calls, replies, strict=True):
+                if outcome["ok"]:
+                    call_report["succeeded"] += 1
+                else:
+                    call_report["failed"] += 1
+                    call_report["failures"].append(
+                        {"tool_id": call["tool_id"], "error": outcome["error"]}
+                    )
+            await send(f'{{"ok": true, "results": [{", ".join(fitted)}]}}')
         raise GatewayError("Workflow failed. Return a JSON value within the execution limits.")
 
     def _check_batch(self, payload: str, allowed: frozenset[str]) -> list[dict]:
@@ -287,10 +312,11 @@ class WorkflowRunner:
         # ASCII escapes keep U+2028 and U+2029, which Node's readline treats as line breaks,
         # out of the frame.
         encoded, used = [], 0
-        for reply in replies:
+        for index, reply in enumerate(replies):
             line = json.dumps(reply, allow_nan=False)
             if reply["ok"] and used + len(line) > self.limits.guest_batch_bytes:
-                line = json.dumps({"ok": False, "error": BATCH_OVERFLOW})
+                replies[index] = {"ok": False, "error": BATCH_OVERFLOW}
+                line = json.dumps(replies[index])
             used += len(line)
             encoded.append(line)
         return encoded

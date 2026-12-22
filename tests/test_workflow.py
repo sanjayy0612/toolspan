@@ -158,3 +158,37 @@ def test_exited_idle_worker_is_replaced_before_next_run():
             assert workflow._idle[0].process.pid != dead_worker.process.pid
 
     asyncio.run(scenario())
+
+
+def test_call_report_keeps_timeout_when_script_returns_empty_list():
+    class SlowGitHubFixture(GitHubFixture):
+        async def call_tool(self, name, arguments):
+            if arguments["number"] == 3:
+                raise TimeoutError
+            return await super().call_tool(name, arguments)
+
+    async def scenario():
+        gateway = Gateway({"github": SlowGitHubFixture()}, {"github": frozenset({"read_pr"})})
+        await gateway.discover()
+        async with WorkflowRunner(gateway) as workflow:
+            response = await workflow.run(
+                """
+                invokeTools([1, 2, 3].map(number => ({
+                  tool_id: "github/read_pr", arguments: {number},
+                })));
+                return [];
+                """,
+                [TOOL],
+                include_call_report=True,
+            )
+        assert response == {
+            "result": [],
+            "call_report": {
+                "attempted": 3,
+                "succeeded": 2,
+                "failed": 1,
+                "failures": [{"tool_id": TOOL, "error": "The upstream call timed out."}],
+            },
+        }
+
+    asyncio.run(scenario())
