@@ -1,7 +1,9 @@
 """Ask a person before running a tool that takes a real action."""
 
+import hashlib
 import json
 import os
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -48,3 +50,44 @@ class ApprovalLog:
         details = {"arguments": arguments} if shown else {"arguments_omitted": "too long"}
         self.write(request, "asked", tool=tool_id, **details)
         return request
+
+
+class SessionLog(ApprovalLog):
+    """Keep one file per agent session, in a folder for the project the agent works in.
+
+    The file is created by the first approval request, so other sessions leave nothing behind.
+    """
+
+    def __init__(self, root: Path) -> None:
+        # Fail at startup rather than at the first action.
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.root = root
+        self.project: Path | None = None
+        self.host = ""
+        self._file = None
+
+    def close(self) -> None:
+        if self._file is not None:
+            super().close()
+            self._file = None
+
+    def start(self, tool_id: str, arguments: dict) -> str:
+        if self._file is None:
+            self._open()
+        return super().start(tool_id, arguments)
+
+    def _open(self) -> None:
+        project = self.project or Path.cwd()
+        name = re.sub(r"[^\w.-]+", "_", project.name)[:60].strip(".") or "project"
+        # The suffix separates projects whose folders share a name.
+        suffix = hashlib.sha256(os.fsencode(project)).hexdigest()[:8]
+        folder = self.root / f"{name}-{suffix}"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        session = uuid.uuid4().hex
+        started = datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%SZ")
+        super().__init__(folder / f"{started}-{session[:8]}.jsonl")
+        try:
+            self.write(session, "session", project=str(project), host=self.host)
+        except OSError:
+            self.close()
+            raise

@@ -1,16 +1,23 @@
 import asyncio
 import json
+import os
 import stat
+import sys
 from contextlib import closing
+from pathlib import Path
 
 import pytest
-from mcp.types import CallToolResult
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.types import CallToolResult, ElicitResult, ListRootsResult, Root
 from test_approval import MERGE, READ, SCRIPT, Upstream
 
-from toolspan.approval import ApprovalLog
+from toolspan.approval import ApprovalLog, SessionLog
 from toolspan.embedded import open_executor
 from toolspan.limits import Limits
 from toolspan.server import connect_gateway, load_approval_log, load_connectors
+
+ASK = "github/merge_pull_request"
 
 
 async def yes(tool_id, arguments):
@@ -180,7 +187,8 @@ def test_an_action_runs_only_if_its_request_and_approval_were_saved(tmp_path, br
         assert "log could not be written" in result[2]
 
 
-def test_configuration_opens_the_log_beside_the_config_file(tmp_path):
+def test_configuration_turns_the_log_on(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
     path = tmp_path / "toolspan.toml"
     table = (
         '[connectors.github]\nurl = "https://x.invalid"\nread_tools = []\ntoken_env = "NONE_X"\n'
@@ -192,17 +200,78 @@ def test_configuration_opens_the_log_beside_the_config_file(tmp_path):
 
     path.write_text(table)
     assert asyncio.run(connect()) is None
-    path.write_text('approval_log = "log.jsonl"\n' + table)
+    assert not (tmp_path / ".toolspan").exists()
+    path.write_text("approval_log = true\n" + table)
     assert asyncio.run(connect()) is not None
-    assert (tmp_path / "log.jsonl").exists()
+    folder = tmp_path / ".toolspan/approvals"
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+    assert list(folder.iterdir()) == []
 
-    path.write_text("approval_log = 3\n" + table)
-    with pytest.raises(ValueError, match="file path"):
+    path.write_text('approval_log = "log"\n' + table)
+    with pytest.raises(ValueError, match="true or false"):
         load_approval_log(path)
     # Written below a table, the key would otherwise be ignored and nothing recorded.
-    path.write_text(table + 'approval_log = "log.jsonl"\n')
+    path.write_text(table + "approval_log = true\n")
     with pytest.raises(ValueError, match="before the first"):
         load_connectors(path)
-    path.write_text('approval_log = "missing/log.jsonl"\n' + table)
-    with pytest.raises(FileNotFoundError):
-        asyncio.run(connect())
+
+
+def test_projects_with_the_same_name_and_sessions_are_kept_apart(tmp_path):
+    root = tmp_path / "logs"
+    for project in ("/a/my app", "/a/my app", "/b/my app", "/"):
+        with closing(SessionLog(root)) as log:
+            log.project = Path(project)
+            log.write(log.start(MERGE, {}), "approved")
+            log.start(MERGE, {})
+    folders = {folder.name: len(list(folder.iterdir())) for folder in root.iterdir()}
+    assert sorted(folders.values()) == [1, 1, 2]
+    assert sorted(name.rsplit("-", 1)[0] for name in folders) == ["my_app", "my_app", "project"]
+    for file in root.glob("*/*.jsonl"):
+        assert events(entries(file)) == ["session", "asked", "approved", "asked"]
+        assert stat.S_IMODE(file.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("roots", ["named", "none", "broken"])
+def test_the_project_comes_from_the_host_or_the_starting_folder(tmp_path, roots):
+    repo = Path(__file__).parent.parent
+    project = tmp_path / "my app"
+    code = f'return invokeTool("{ASK}", {{number: 102}}).ok;'
+
+    async def person(context, params):
+        return ElicitResult(action="accept", content={"approve": True})
+
+    async def list_roots(context):
+        if roots == "broken":
+            raise RuntimeError("no roots")
+        return ListRootsResult(roots=[Root(uri=project.as_uri())])
+
+    async def scenario():
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "examples.approval_server", "--approval-log", "--journal"]
+            + [str(tmp_path / "journal")],
+            env={"HOME": str(tmp_path), "PATH": os.environ["PATH"], "PYTHONPATH": str(repo)},
+            cwd=tmp_path,
+        )
+        async with (
+            asyncio.timeout(20),
+            stdio_client(params) as (read, write),
+            ClientSession(
+                read,
+                write,
+                elicitation_callback=person,
+                list_roots_callback=None if roots == "none" else list_roots,
+            ) as session,
+        ):
+            await session.initialize()
+            for _ in range(2):
+                reply = await session.call_tool("run_workflow", {"code": code, "tool_ids": [ASK]})
+                assert json.loads(reply.content[0].text)["result"] is True
+
+    asyncio.run(scenario())
+    (file,) = (tmp_path / ".toolspan/approvals").glob("*/*.jsonl")
+    log = entries(file)
+    assert events(log) == ["session"] + ["asked", "approved", "succeeded"] * 2
+    expected = project if roots == "named" else tmp_path
+    assert Path(log[0]["project"]).resolve() == expected.resolve()
+    assert log[0]["host"] == "mcp"

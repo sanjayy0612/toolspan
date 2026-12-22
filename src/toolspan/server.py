@@ -1,6 +1,7 @@
 """Local stdio gateway with operator-configured Streamable HTTP connectors."""
 
 import argparse
+import asyncio
 import logging
 import re
 import tomllib
@@ -8,17 +9,21 @@ from contextlib import asynccontextmanager, closing, nullcontext
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
-from mcp.types import ClientCapabilities, ElicitationCapability
+from mcp.types import ClientCapabilities, ElicitationCapability, RootsCapability
 from pydantic import Field
 
-from toolspan.approval import ApprovalLog, Approver, describe
+from toolspan.approval import ApprovalLog, Approver, SessionLog, describe
 from toolspan.connectors import ConnectorConfig, open_connectors
 from toolspan.gateway import GatewayError, rejection_message
 from toolspan.limits import Limits
 from toolspan.workflow import WorkflowRunner
+
+logger = logging.getLogger(__name__)
+APPROVAL_LOGS = ".toolspan/approvals"  # Inside the home folder, so no project can commit it.
 
 
 def load_connectors(config_path: Path) -> list[ConnectorConfig]:
@@ -63,23 +68,20 @@ def load_limits(config_path: Path) -> Limits:
         return Limits.from_config(tomllib.load(config_file).get("limits", {}))
 
 
-def load_approval_log(config_path: Path) -> Path | None:
-    """Return the log's path. A relative path starts at the configuration file's folder."""
+def load_approval_log(config_path: Path) -> SessionLog | None:
     with config_path.open("rb") as config_file:
-        path = tomllib.load(config_file).get("approval_log")
-    if path is None:
-        return None
-    if not isinstance(path, str) or not path:
-        raise ValueError("approval_log must be a file path.")
-    return config_path.parent / Path(path).expanduser()
+        enabled = tomllib.load(config_file).get("approval_log", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("approval_log must be true or false.")  # noqa: TRY004
+    return SessionLog(Path.home() / APPROVAL_LOGS) if enabled else None
 
 
 @asynccontextmanager
 async def connect_gateway(config_path: Path):
     limits = load_limits(config_path)
     connectors = load_connectors(config_path)
-    path = load_approval_log(config_path)
-    with closing(ApprovalLog(path)) if path else nullcontext() as log:
+    approval_log = load_approval_log(config_path)
+    with closing(approval_log) if approval_log else nullcontext() as log:
         async with open_connectors(connectors, limits, log) as gateway:
             yield gateway
 
@@ -123,6 +125,25 @@ def approver(ctx: Context) -> Approver | None:
     return approve
 
 
+async def identify(ctx: Context, log: ApprovalLog | None) -> None:
+    """Tell the session's log which project and host it belongs to, once."""
+    if not isinstance(log, SessionLog) or log.project is not None:
+        return
+    # Hosts without roots, such as Codex, start the gateway in the project folder.
+    project = Path.cwd()
+    if ctx.session.check_client_capability(ClientCapabilities(roots=RootsCapability())):
+        try:
+            async with asyncio.timeout(5):
+                roots = (await ctx.session.list_roots()).roots
+            if roots:
+                project = Path(url2pathname(urlsplit(str(roots[0].uri)).path))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("The host did not name its project: %s", type(exc).__name__)
+    if params := ctx.session.client_params:
+        log.host = params.clientInfo.name
+    log.project = project
+
+
 def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
     @asynccontextmanager
     async def lifespan(_server):
@@ -151,9 +172,9 @@ def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
     async def invoke_tool(tool_id: str, arguments: dict, ctx: Context) -> dict:
         """Call an authorized upstream tool by the exact ID returned by find_tools."""
         try:
-            result = await ctx.request_context.lifespan_context[0].invoke_tool(
-                tool_id, arguments, approve=approver(ctx)
-            )
+            gateway = ctx.request_context.lifespan_context[0]
+            await identify(ctx, gateway.approval_log)
+            result = await gateway.invoke_tool(tool_id, arguments, approve=approver(ctx))
         except GatewayError as exc:
             raise ToolError(str(exc)) from None
         if result.get("isError"):
@@ -177,9 +198,9 @@ def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
         A call that needs approval pauses the code until a person answers, then continues.
         """
         try:
-            result = await ctx.request_context.lifespan_context[1].run(
-                code, tool_ids, approve=approver(ctx)
-            )
+            gateway, runner = ctx.request_context.lifespan_context
+            await identify(ctx, gateway.approval_log)
+            result = await runner.run(code, tool_ids, approve=approver(ctx))
         except GatewayError as exc:
             raise ToolError(str(exc)) from None
         return {"result": result}

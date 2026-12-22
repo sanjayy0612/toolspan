@@ -11,10 +11,10 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from toolspan.approval import ApprovalLog
+from toolspan.approval import ApprovalLog, SessionLog
 from toolspan.gateway import Gateway
 from toolspan.limits import Limits
-from toolspan.server import build_server
+from toolspan.server import APPROVAL_LOGS, build_server
 
 READ_TOOLS = frozenset({"list_pull_requests", "get_checks"})
 ASK_TOOLS = frozenset({"merge_pull_request"})
@@ -71,7 +71,7 @@ def demo_server(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--journal", type=Path, required=True)
-    parser.add_argument("--approval-log", type=Path)
+    parser.add_argument("--approval-log", action="store_true")
     options = parser.parse_args()
-    log = ApprovalLog(options.approval_log) if options.approval_log else None
+    log = SessionLog(Path.home() / APPROVAL_LOGS) if options.approval_log else None
     demo_server(options.journal, approval_log=log).run(transport="stdio")

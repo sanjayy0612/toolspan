@@ -5,7 +5,6 @@ __pycache__/
 *.egg-info/
 .env
 toolspan.toml
-approvals.jsonl
 dist/
 
 node_modules/
