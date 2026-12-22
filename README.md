@@ -1,6 +1,4 @@
-# Toolspan
-
-![Toolspan logo](docs/brand/toolspan-logo.png)
+# <img src="docs/brand/toolspan-icon.png" alt="" width="40" height="40"> Toolspan
 
 A self-hosted Python gateway for existing MCP tools with direct calls and
 sandboxed JavaScript workflows.
