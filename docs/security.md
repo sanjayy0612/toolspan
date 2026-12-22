@@ -25,6 +25,25 @@ make the same distinction at the broker, where the actual connector, tool, and
 arguments are known. An approved action should still run inside the normal
 isolation and resource budgets. [Codex sandbox and approval policies](https://learn.chatgpt.com/docs/sandboxing)
 
+## Connector recovery
+
+The standalone gateway supervises each connector separately and reconnects with
+backoff. A connector that is down or missing its token disables only its own
+tools. `find_tools` adds a `{connector, error}` entry for it, and calls return
+an error that names the connector. Neither exposes the URL, the token, or the
+underlying exception, and stderr records only exception types.
+
+Each reconnect and each `notifications/tools/list_changed` reloads the catalog
+through the operator allowlist. A failed reload keeps the last good catalog. An
+upstream can therefore change the description and schema of an allowlisted tool
+while Toolspan is running, but it cannot add a tool that is not on the list.
+
+A call is repeated at most once, and only when its session was lost, within the
+same 20-second deadline. The upstream may have run the first attempt. This is
+acceptable only because operators allowlist read-only tools. Timeouts, tool
+errors, protocol errors, and HTTP errors are never retried. Embedded hosts own
+their connections, so none of this applies to them.
+
 ## Verification
 
 Verify that the guest has no host runtime APIs, scope violations prevent
