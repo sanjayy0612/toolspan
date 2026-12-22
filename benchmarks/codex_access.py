@@ -23,7 +23,9 @@ def serve_fixture() -> None:
     server.run()
 
 
-async def probe(log_dir: str, *, github: bool = False, experiment=None) -> None:
+async def probe(
+    log_dir: str, *, github: bool = False, experiment=None, timeout: float = 45
+) -> None:
     launch = json.dumps(sys.executable)
     registration = (
         f"mcp_servers={{toolspan_fixture={{command={launch},"
@@ -98,6 +100,8 @@ async def probe(log_dir: str, *, github: bool = False, experiment=None) -> None:
 
     async def rpc(method, params):
         nonlocal sequence
+        if reader.done():
+            raise RuntimeError("Codex App Server has exited.")
         sequence += 1
         request_id = sequence
         future = asyncio.get_running_loop().create_future()
@@ -115,7 +119,7 @@ async def probe(log_dir: str, *, github: bool = False, experiment=None) -> None:
 
     reader = asyncio.create_task(drain_events())
     try:
-        async with asyncio.timeout(300 if experiment else 45):
+        async with asyncio.timeout(timeout):
             await rpc(
                 "initialize",
                 {

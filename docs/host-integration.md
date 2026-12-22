@@ -60,11 +60,29 @@ A provider credential was still needed by Codex. No model turn ran.
 The benchmark executes real tool calls, checks results and upstream call counts
 for equality, then replays fixed transcripts with the `o200k_base` tokenizer.
 The three paths use the same authorized tools. The narrow native baseline
-includes both authorized schemas up front. The other two paths use tool
-discovery, then direct dispatch or a single workflow. Counts sum each turn's
-full JSON input and output. A real provider can serialize and cache context
-differently. The estimate excludes model reasoning, retries, system prompts,
-and provider-specific overhead.
+includes both authorized schemas up front. The other two paths carry all three
+Toolspan definitions, taken from the server, and use tool discovery followed by
+direct dispatch or a single workflow. Replies are the text that the server
+returns. Counts sum each turn's full JSON input and output. A real provider can
+serialize and cache context differently. The estimate excludes model reasoning,
+retries, system prompts, and provider-specific overhead.
+
+| Task on the pinned fixture | Narrow native direct | Discovery + direct | Discovery + workflow |
+| --- | ---: | ---: | ---: |
+| Single check lookup | 6,866 | 25,571 | 22,202 |
+| PR scan, four PRs | 19,702 | 61,063 | 17,074 |
+
+On this surface the PR scan replay used about 13% fewer tokens than the narrow
+direct baseline, and the single lookup used about 3.2 times as many. The
+`find_tools` reply is a large part of both Toolspan paths: 5,882 tokens, resent
+on every later turn. It would be 1,277 without the output schema that the GitHub
+server declares for `pull_request_read`.
+
+### Earlier replay with abbreviated definitions
+
+These figures predate that change. They used shortened, hand-written
+definitions of the Toolspan tools and compact replies, without output schemas,
+and a much smaller fixture. They do not describe the shipped interface.
 
 | Task | Narrow native direct | Discovery + direct | Discovery + workflow |
 | --- | ---: | ---: | ---: |
@@ -73,8 +91,9 @@ and provider-specific overhead.
 | Live GitHub single check lookup | 2,278 | 2,611 | 2,743 |
 | Live GitHub PR scan, two PRs | 8,180 | 8,654 | 2,938 |
 
-The live PR scan replay used about 64% fewer tokens than the narrow direct
-baseline. The live single lookup replay used about 20% more. These are
+In that setup the live PR scan replay used about 64% fewer tokens than the
+narrow direct baseline. The live single lookup replay used about 20% more. The
+live rows have not been rerun with the current definitions. These are
 estimates on two tasks using live tool payloads. Model-generated workflows,
 provider usage, correctness across a broader task suite, and billed-token
 savings still need a controlled agent trial.
@@ -101,25 +120,66 @@ can increase work.
 ## Codex model benchmark
 
 ```sh
-# Set TOOLSPAN_GITHUB_TOKEN in the launching environment.
-uv run --locked python -m benchmarks.codex_model --pairs 2
+# Pinned fixture. Spends Codex model usage. No GitHub token needed.
+uv run --locked python -m benchmarks.codex_model --pairs 4
+# Set TOOLSPAN_GITHUB_TOKEN in the launching environment for live GitHub.
+uv run --locked python -m benchmarks.codex_model --live --pairs 4
 ```
 
-The harness opens a temporary Codex-owned GitHub MCP connection using the
-official read-only endpoint. Each model trial runs in a fresh ephemeral
-thread with a fixed tool surface and no execution environment. Both surfaces
-forward to the same GitHub connection through Codex App Server. The direct
-surface exposes the two upstream tools. The workflow surface exposes one
-dynamic tool that runs model-generated JavaScript in Toolspan. The harness
-checks the final JSON answer against an independent tool run and checks
-that each trial made one listing and two check-run calls.
+The harness compares two sets of tools in fresh ephemeral Codex App Server
+threads with no execution environment:
 
-The stock Codex configuration had no GitHub MCP registration. The harness
+- **Direct** exposes the upstream `list_pull_requests` and `pull_request_read`.
+- **Toolspan** exposes `find_tools`, `invoke_tool` and `run_workflow`. The
+  definitions come from the running Toolspan server and every call goes through
+  it over in-memory MCP streams.
+
+Both arms get the same prompt and instructions. The prompt states the question
+and the answer format. It names no tools, IDs, arguments or response shapes. The
+model has to discover the upstream tools before it can write a workflow.
+
+The default upstream is a pinned fixture: synthetic pull requests and check runs
+shaped like the GitHub MCP server's output, served with that server's published
+tool definitions. Two of the four PRs in scope have failing checks. One has only
+passing, skipped and neutral checks, and one has cancelled and unfinished checks.
+`--live` uses the official read-only GitHub endpoint through Codex's connection,
+with `--repo` and `--prs` to choose the scope. The harness refuses to start when
+the expected answer is empty, because a run that checks nothing would pass.
+
+Pairs alternate which arm goes first. Each run prints one JSON line with its
+answer, usage, latency, rejected calls and upstream calls. A run succeeds when
+the turn completes with the correct answer. Failed, crashed and timed-out runs
+stay in the results. The summary gives each arm's success rate, then median
+input, cached input, output and total tokens and latency, once for all runs and
+once for successful runs only. `runs_with_usage` shows how many runs reported
+tokens.
+
+Limits of the harness:
+
+- Tool replies reach the model as MCP text content. A host that forwards
+  structured content instead will use different token counts.
+- Fixture latency has no upstream network time.
+- Live PRs can change during a benchmark, while the expected answer is read once
+  at the start.
+- One task with two upstream tools does not represent large tool catalogs.
+
+No model results have been recorded with this harness yet.
+
+### Earlier results with a hinted, single-tool surface
+
+The figures in the next two sections, including the 88% reductions, came from an
+earlier harness and **do not describe the shipped interface**. Its workflow arm
+exposed one `run_workflow` tool with a custom description and skipped
+`find_tools`. Its prompts gave the model the tool IDs, argument values and
+response shapes. It also ran against live PRs without requiring any of them to
+be failing, so an empty answer could pass. The numbers are kept as a record of
+that experiment.
+
+The stock Codex configuration had no GitHub MCP registration. That harness
 supplied a session-local registration and left the installed configuration
-untouched. This is an App Server integration experiment. Persistent client
-onboarding remains separate.
+untouched. It checked that each trial made one listing and two check-run calls.
 
-### Observed model usage
+#### Observed model usage
 
 The first two verified pairs used `gpt-6-luna` with low reasoning effort.
 Each direct run made one rejected tool attempt when it supplied a listing
@@ -140,7 +200,7 @@ body contract fixed that run class. These counts are reported by Codex App
 Server and include cached input. They are usage observations for one task on
 one repository and do not imply an equivalent reduction in billed cost.
 
-### Control pair with no rejected calls
+#### Control pair with no rejected calls
 
 The harness normalized the listing query to the same page and filters in
 both modes. Both completed and passed the answer and call-count checks with
@@ -151,6 +211,7 @@ no tool errors.
 | Direct | 3 | 12,132 | 8,261 | 143 | 12,275 | 14.51 s |
 | Workflow | 1 | 1,194 | 0 | 229 | 1,423 | 12.71 s |
 
-The control used 88.4% fewer reported total tokens for this task. Excluding
+The control used 88.4% fewer reported total tokens for this task, with the
+hinted single-tool surface described above. Excluding
 cached input from both totals gives 4,014 and 1,423, or 64.5% fewer tokens.
 That calculation is a usage comparison and does not apply provider pricing.
