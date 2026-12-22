@@ -70,4 +70,4 @@ gateway enforce a wall-clock deadline and terminate the worker on expiry.
 Measure cold and warm startup, runtime overhead, and memory against the direct
 MCP baseline. Before shared deployment, evaluate an OS-level isolation layer
 such as gVisor and test worker cleanup and containment. The first gateway
-milestone registers direct calls only. [Pi Code Mode implementation](https://github.com/earendil-works/pi/blob/main/packages/codemode/README.md)
+milestone now includes a local QuickJS worker and a direct-call benchmark. [Pi Code Mode implementation](https://github.com/earendil-works/pi/blob/main/packages/codemode/README.md)
