@@ -13,10 +13,12 @@ import httpx
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.types import CallToolResult, TextContent, Tool
 
 from toolspan import connectors, gateway
-from toolspan.connectors import ConnectorConfig, open_connectors
+from toolspan.connectors import Connector, ConnectorConfig, open_connectors
 from toolspan.gateway import GatewayError
+from toolspan.limits import Limits
 from toolspan.server import build_server, connect_gateway, load_connectors
 from toolspan.workflow import WorkflowRunner
 
@@ -613,3 +615,29 @@ def test_find_tools_keeps_its_name_and_parameters(tmp_path):
     tools = asyncio.run(build_server(tmp_path / "unused.toml").list_tools())
     find = next(tool for tool in tools if tool.name == "find_tools")
     assert find.inputSchema["properties"].keys() == {"query", "limit"}
+
+
+def test_workflow_reduces_a_result_too_large_for_a_direct_call(monkeypatch):
+    async def serve(self, link, refresh):
+        await asyncio.Future()
+
+    async def large(self, name, arguments):
+        return CallToolResult(content=[TextContent(type="text", text="x" * 100_000)])
+
+    monkeypatch.setattr(Connector, "_serve", serve)
+    monkeypatch.setattr(Connector, "call_tool", large)
+    monkeypatch.setattr(Connector, "problem", None)
+    monkeypatch.setattr(Connector, "connected", True)
+
+    async def scenario():
+        config = ConnectorConfig("up", "https://unused.invalid", frozenset({"read"}))
+        async with open_connectors([config], Limits(max_calls=3)) as gateway:
+            gateway.catalog = {"up/read": Tool(name="read", inputSchema={"type": "object"})}
+            with pytest.raises(GatewayError, match="size limit"):
+                await gateway.invoke_tool("up/read", {})
+            async with WorkflowRunner(gateway) as runner:
+                code = 'return invokeTool("up/read", {}).result.content[0].text.length;'
+                assert await runner.run(code, ["up/read"]) == 100_000
+                assert runner.limits.max_calls == 3
+
+    asyncio.run(scenario())

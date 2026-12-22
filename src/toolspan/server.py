@@ -81,7 +81,9 @@ def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
         ctx: Context,
         limit: Annotated[int, Field(ge=1, le=10)] = 5,
     ) -> list[dict]:
-        """Search the configured tool catalog and return matching tool IDs and declared schemas.
+        """Search the configured tool catalog and return matching tool IDs and input schemas.
+
+        output_fields, when present, outlines the fields of the tool's JSON output.
 
         An entry with a connector and an error means that connector's tools cannot be used now,
         so tools may be missing from the results.

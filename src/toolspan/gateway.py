@@ -18,6 +18,9 @@ from toolspan.limits import Limits
 logger = logging.getLogger(__name__)
 MAX_REJECTION = 1000
 CALL_TIMEOUT = 20
+MAX_OUTLINE = 2000
+OUTLINE_DEPTH = 4
+OUTLINE_NODES = 1000  # Bounds the work on wide recursive schemas.
 
 
 class ToolConnection(Protocol):
@@ -38,6 +41,38 @@ def rejection_message(result: dict) -> str:
     if len(text) > MAX_REJECTION:
         text = text[:MAX_REJECTION] + "..."
     return f"The upstream tool rejected the request: {text}"
+
+
+def outline(schema: dict) -> str:
+    """List an output schema's field names. Full schemas can cost thousands of tokens."""
+
+    visited = 0
+
+    def walk(node: object, depth: int) -> str:
+        nonlocal visited
+        visited += 1
+        if not isinstance(node, dict) or depth > OUTLINE_DEPTH or visited > OUTLINE_NODES:
+            return ""
+        if isinstance(ref := node.get("$ref"), str):
+            if not ref.startswith("#/"):
+                return ""
+            target = schema
+            for key in ref[2:].split("/"):
+                target = target.get(key) if isinstance(target, dict) else None
+            return walk(target, depth + 1)
+        for union in ("oneOf", "anyOf", "allOf"):
+            if isinstance(node.get(union), list):
+                options = dict.fromkeys(walk(option, depth) for option in node[union])
+                return " | ".join(option for option in options if option)
+        if isinstance(fields := node.get("properties"), dict):
+            names = (name + walk(field, depth + 1) for name, field in fields.items())
+            return "{" + ", ".join(names) + "}"
+        if "items" in node:
+            return f"[{walk(node['items'], depth + 1)}]"
+        return ""
+
+    text = walk(schema, 0)
+    return text if len(text) <= MAX_OUTLINE else text[:MAX_OUTLINE] + "..."
 
 
 class Gateway:
@@ -106,9 +141,10 @@ class Gateway:
                 "id": tool_id,
                 "description": (tool.description or "")[:1500],
                 "input_schema": tool.inputSchema,
-                **({"output_schema": tool.outputSchema} if tool.outputSchema else {}),
+                **({"output_fields": fields} if fields else {}),
             }
             for _, tool_id, tool in sorted(matches)[:limit]
+            for fields in [outline(tool.outputSchema or {})]
         ]
 
     async def invoke_tool(

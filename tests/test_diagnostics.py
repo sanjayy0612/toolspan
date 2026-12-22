@@ -3,7 +3,7 @@ import asyncio
 import pytest
 from mcp.types import CallToolResult, ImageContent, ListToolsResult, TextContent, Tool
 
-from toolspan.gateway import Gateway, GatewayError
+from toolspan.gateway import MAX_OUTLINE, Gateway, GatewayError, outline
 from toolspan.server import build_server
 from toolspan.workflow import WorkflowRunner
 
@@ -118,13 +118,47 @@ def test_unexpected_connector_exception_is_contained_and_siblings_finish():
     assert upstream.finished == 2
 
 
-def test_find_tools_returns_output_schema_only_when_declared():
+def test_find_tools_outlines_output_only_when_declared():
     async def scenario():
         gateway = await open_gateway(Upstream())
-        assert gateway.find_tools("read")[0]["output_schema"] == OUTPUT_SCHEMA
-        assert "output_schema" not in gateway.find_tools("plain")[0]
+        assert gateway.find_tools("read")[0]["output_fields"] == "{n}"
+        assert "output_fields" not in gateway.find_tools("plain")[0]
 
     asyncio.run(scenario())
+
+
+def test_output_outline_names_fields_across_unions_references_and_lists():
+    schema = {
+        "$defs": {"Run": {"type": "object", "properties": {"name": {}, "conclusion": {}}}},
+        "oneOf": [
+            {"type": "null"},
+            {
+                "properties": {
+                    "total": {"type": "integer"},
+                    "runs": {"type": "array", "items": {"$ref": "#/$defs/Run"}},
+                }
+            },
+            {"type": "array", "items": {"properties": {"id": {}}}},
+        ],
+    }
+    assert outline(schema) == "{total, runs[{name, conclusion}]} | [{id}]"
+
+
+def test_output_outline_survives_recursive_odd_and_huge_schemas():
+    node = {"properties": {"child": {"$ref": "#/$defs/Node"}}}
+    assert outline({"$defs": {"Node": node}, "$ref": "#/$defs/Node"}).startswith("{child{child")
+    wide = {"properties": {"p" * 40 + str(n): {} for n in range(5000)}}
+    assert len(outline(wide)) <= MAX_OUTLINE + 3
+    for odd in (
+        {},
+        {"$ref": "https://schema.invalid/x"},
+        {"$ref": "#/missing"},
+        {"properties": {"a": True}},
+        {"items": True},
+        {"properties": []},
+        {"anyOf": "x"},
+    ):
+        assert isinstance(outline(odd), str)
 
 
 def test_run_workflow_description_states_the_contract(tmp_path):

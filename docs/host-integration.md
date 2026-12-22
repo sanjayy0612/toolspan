@@ -69,14 +69,15 @@ retries, system prompts, and provider-specific overhead.
 
 | Task on the pinned fixture | Narrow native direct | Discovery + direct | Discovery + workflow |
 | --- | ---: | ---: | ---: |
-| Single check lookup | 6,866 | 25,571 | 22,202 |
-| PR scan, four PRs | 19,702 | 61,063 | 17,074 |
+| Single check lookup | 6,866 | 14,671 | 11,302 |
+| PR scan, four PRs | 19,702 | 44,688 | 6,174 |
 
-On this surface the PR scan replay used about 13% fewer tokens than the narrow
-direct baseline, and the single lookup used about 3.2 times as many. The
-`find_tools` reply is a large part of both Toolspan paths: 5,882 tokens, resent
-on every later turn. It would be 1,277 without the output schema that the GitHub
-server declares for `pull_request_read`.
+On this surface the PR scan replay used about 69% fewer tokens than the narrow
+direct baseline, and the single lookup used about 1.6 times as many. The
+`find_tools` reply, about 1,820 tokens, is resent on every later turn. It lists
+the field names of a declared output schema. Sending GitHub's full schema for
+`pull_request_read` instead raised the reply to 5,882 tokens and cut the scan's
+saving to about 13%.
 
 ### Earlier replay with abbreviated definitions
 
