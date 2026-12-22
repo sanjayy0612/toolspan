@@ -1,3 +1,7 @@
+# Optional. Keep a history of each approval request, the answer, and the outcome, in
+# ~/.toolspan/approvals. It includes the arguments. Keep this line above the first [table].
+# approval_log = true
+
 [connectors.github]
 url = "https://api.githubcopilot.com/mcp/"
 token_env = "TOOLSPAN_GITHUB_TOKEN"

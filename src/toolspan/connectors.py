@@ -22,6 +22,7 @@ from mcp.types import (
     ToolListChangedNotification,
 )
 
+from toolspan.approval import ApprovalLog
 from toolspan.gateway import OUTCOME_UNKNOWN, Gateway, GatewayError
 from toolspan.limits import Limits
 
@@ -346,7 +347,9 @@ class ConnectorGateway(Gateway):
 
 @asynccontextmanager
 async def open_connectors(
-    configs: Iterable[ConnectorConfig], limits: Limits | None = None
+    configs: Iterable[ConnectorConfig],
+    limits: Limits | None = None,
+    approval_log: ApprovalLog | None = None,
 ) -> AsyncIterator[ConnectorGateway]:
     """Start every connector in the background and yield without waiting for any of them."""
     connectors = {config.name: Connector(config) for config in configs}
@@ -355,6 +358,7 @@ async def open_connectors(
         {name: connector.config.read_tools for name, connector in connectors.items()},
         limits,
         {name: connector.config.ask_tools for name, connector in connectors.items()},
+        approval_log,
     )
     tasks = [
         asyncio.create_task(connector.supervise(partial(host.refresh, name)))

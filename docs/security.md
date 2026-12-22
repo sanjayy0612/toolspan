@@ -98,7 +98,44 @@ workflow, because both pass through the same check.
   error says that the action may have happened. If a run fails after an approved
   action, the error lists the actions it had started.
 
-Limits of this control:
+### Approval log
+
+Set `approval_log = true` to keep a history in your home folder:
+
+```
+~/.toolspan/approvals/<project>-<id>/<start time>-<id>.jsonl
+```
+
+Each project has a folder, and each agent session that requests an action has a
+file with one JSON line per event. It is off by default, because it stores the
+arguments, which can contain private data. The folder is hidden and closed to
+other users of the computer, but it is not secret from programs running as you,
+including the agent. Lines with the same `request` value belong together.
+
+The project comes from the host's MCP roots, as in Claude Code. Codex does not
+send roots, so Toolspan uses the folder it was started in. Start it with
+`uv --project`, because `uv --directory` changes that folder to Toolspan's own.
+Embedded hosts pass `approval_log=ApprovalLog(path)` and choose the file.
+
+| Event | Meaning |
+| --- | --- |
+| `session` | First line of a file. Names the project folder and the host. |
+| `asked` | A script or agent requested this tool with these arguments. |
+| `refused` | It did not run. `reason` says why, such as a no or a timeout. |
+| `approved` | The host returned a yes. Written before the action is sent. |
+| `not_run` | It was approved, but could not be sent. |
+| `succeeded` | The upstream reported success. |
+| `rejected` | The upstream returned an error. |
+| `error` | No usable result. `reason` says whether the action may have happened. |
+
+If a request or a yes cannot be recorded, the action does not run. A request
+whose last event is `approved` was interrupted, so check the upstream. The log
+shows the host's answer, not who gave it. It is a plain file that anything running
+as you can edit, so it is not tamper-proof. Old files are never
+deleted, and reads are not recorded.
+
+### Limits of approval
+
 
 - It covers only calls that pass through Toolspan. An agent with a shell or
   another connection to the same service can bypass it.

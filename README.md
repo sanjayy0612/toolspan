@@ -68,7 +68,7 @@ Add to `~/.codex/config.toml`, then start a new Codex session and check
 ```toml
 [mcp_servers.toolspan]
 command = "uv"
-args = ["--directory", "/absolute/path/to/toolspan", "run", "--locked", "toolspan", "--config", "toolspan.toml"]
+args = ["--project", "/absolute/path/to/toolspan", "run", "--locked", "toolspan", "--config", "/absolute/path/to/toolspan/toolspan.toml"]
 env_vars = ["TOOLSPAN_GITHUB_TOKEN"]
 ```
 
@@ -87,7 +87,7 @@ environment where the token is set and check `/mcp`.
     "toolspan": {
       "type": "stdio",
       "command": "uv",
-      "args": ["--directory", "/absolute/path/to/toolspan", "run", "--locked", "toolspan", "--config", "toolspan.toml"],
+      "args": ["--project", "/absolute/path/to/toolspan", "run", "--locked", "toolspan", "--config", "/absolute/path/to/toolspan/toolspan.toml"],
       "env": {"TOOLSPAN_GITHUB_TOKEN": "${TOOLSPAN_GITHUB_TOKEN}"}
     }
   }
@@ -110,7 +110,7 @@ For OpenCode v2, merge this into `opencode.json` and check `opencode mcp list`.
     "servers": {
       "toolspan": {
         "type": "local",
-        "command": ["uv", "--directory", "/absolute/path/to/toolspan", "run", "--locked", "toolspan", "--config", "toolspan.toml"],
+        "command": ["uv", "--project", "/absolute/path/to/toolspan", "run", "--locked", "toolspan", "--config", "/absolute/path/to/toolspan/toolspan.toml"],
         "environment": {"TOOLSPAN_GITHUB_TOKEN": "{env:TOOLSPAN_GITHUB_TOKEN}"},
         "codemode": false
       }
@@ -155,7 +155,19 @@ MCP server, then ask your agent to merge the one PR whose checks pass:
 uv --directory /absolute/path/to/toolspan run --locked python -m examples.approval_server --journal /tmp/toolspan-journal
 ```
 
-The journal lists every call that ran. This protects only calls that go through
+The journal lists every call that ran.
+
+To keep a history of what was asked, what you answered, and what happened, add
+this as the first line of `toolspan.toml`:
+
+```toml
+approval_log = true
+```
+
+Toolspan then keeps a hidden folder for each project, with one file for each
+agent session, in `~/.toolspan/approvals/`.
+
+Approval protects only calls that go through
 Toolspan. [How it works and its limits](docs/security.md#approval-for-actions)
 
 ## Benchmarks
