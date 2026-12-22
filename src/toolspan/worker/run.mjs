@@ -97,14 +97,17 @@ function explain(description, code) {
 async function run(request) {
   const vm = module.newContext();
   try {
-    const deadline = performance.now() + request.timeout_ms;
+    let deadline = performance.now() + request.timeout_ms;
     vm.runtime.setMemoryLimit(HEAP_BYTES);
     vm.runtime.setMaxStackSize(256 * 1024);
     vm.runtime.setInterruptHandler(() => performance.now() >= deadline);
     const bridge = vm.newAsyncifiedFunction("broker", async (payload) => {
       wasm._free(wasm._malloc(SUSPEND_RESERVE));
       send({ kind: "calls", payload: vm.getString(payload) });
+      const asked = performance.now();
       const response = await lines.next();
+      // The host times tool calls and pauses its own clock while a person decides.
+      deadline += performance.now() - asked;
       return vm.newString(response.value);
     });
     try {

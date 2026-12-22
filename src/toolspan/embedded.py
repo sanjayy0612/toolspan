@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from mcp.types import CallToolResult, ListToolsResult
 
+from toolspan.approval import Approver
 from toolspan.gateway import Gateway, ToolConnection
 from toolspan.limits import Limits
 from toolspan.workflow import WorkflowRunner
@@ -31,13 +32,23 @@ async def open_executor(
     read_tools: Mapping[str, frozenset[str]],
     *,
     limits: Limits | None = None,
+    ask_tools: Mapping[str, frozenset[str]] | None = None,
+    approve: Approver | None = None,
 ) -> AsyncIterator[WorkflowRunner]:
-    """Borrow authorized connections and own only the worker lifetime."""
+    """Borrow authorized connections and own only the worker lifetime.
+
+    Tools in `ask_tools` run only after `approve` returns True for the exact arguments.
+    """
+    ask_tools = ask_tools or {}
     if connections.keys() != read_tools.keys():
         raise ValueError("Every host connection needs an explicit read-tool allowlist.")
     if any(not name or "/" in name for name in connections):
         raise ValueError("Connector names must be nonempty and cannot contain a slash.")
-    gateway = Gateway(dict(connections), dict(read_tools), limits)
+    if not ask_tools.keys() <= connections.keys():
+        raise ValueError("ask_tools names an unknown connection.")
+    if any(tools & read_tools[name] for name, tools in ask_tools.items()):
+        raise ValueError("A tool cannot be in both read_tools and ask_tools.")
+    gateway = Gateway(dict(connections), dict(read_tools), limits, ask_tools)
     await gateway.discover()
-    async with WorkflowRunner(gateway) as runner:
+    async with WorkflowRunner(gateway, approve=approve) as runner:
         yield runner

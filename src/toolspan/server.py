@@ -11,8 +11,10 @@ from urllib.parse import urlsplit
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import ClientCapabilities, ElicitationCapability
 from pydantic import Field
 
+from toolspan.approval import Approver, describe
 from toolspan.connectors import ConnectorConfig, open_connectors
 from toolspan.gateway import GatewayError, rejection_message
 from toolspan.limits import Limits
@@ -35,13 +37,22 @@ def load_connectors(config_path: Path) -> list[ConnectorConfig]:
         names = config["read_tools"]
         if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
             raise ValueError("read_tools must be a list of audited upstream tool names.")
+        actions = config.get("ask_tools", [])
+        if not isinstance(actions, list) or not all(isinstance(n, str) for n in actions):
+            raise ValueError("ask_tools must be a list of upstream tool names.")
+        if set(names) & set(actions):
+            raise ValueError("A tool cannot be in both read_tools and ask_tools.")
         token_env = config.get("token_env")
         if token_env is not None and not isinstance(token_env, str):
             raise ValueError("token_env must name an environment variable.")
         headers = config.get("headers", {})
         if not isinstance(headers, dict) or not all(isinstance(v, str) for v in headers.values()):
             raise ValueError("headers must be a table of strings.")
-        configs.append(ConnectorConfig(name, config["url"], frozenset(names), headers, token_env))
+        configs.append(
+            ConnectorConfig(
+                name, config["url"], frozenset(names), frozenset(actions), headers, token_env
+            )
+        )
     return configs
 
 
@@ -67,6 +78,35 @@ def quiet_sdk_logs() -> None:
     )
 
 
+# Written by hand because Codex silently cancels forms with extra keys, such as Pydantic's title.
+APPROVAL_FORM = {
+    "type": "object",
+    "properties": {
+        "approve": {"type": "boolean", "description": "Allow this exact action to run once."}
+    },
+    "required": ["approve"],
+}
+
+
+def approver(ctx: Context) -> Approver | None:
+    """Ask through the host's own prompt, or return None if the host has none."""
+    needed = ClientCapabilities(elicitation=ElicitationCapability())
+    if not ctx.session.check_client_capability(needed):
+        return None
+
+    async def approve(tool_id: str, arguments: dict) -> bool:
+        answer = await ctx.session.elicit_form(
+            describe(tool_id, arguments), APPROVAL_FORM, related_request_id=ctx.request_id
+        )
+        if answer.action == "cancel":
+            raise GatewayError(
+                "The approval request was closed without an answer. The call was not run."
+            )
+        return answer.action == "accept" and (answer.content or {}).get("approve") is True
+
+    return approve
+
+
 def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
     @asynccontextmanager
     async def lifespan(_server):
@@ -84,6 +124,7 @@ def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
         """Search the configured tool catalog and return matching tool IDs and input schemas.
 
         output_fields, when present, outlines the fields of the tool's JSON output.
+        needs_approval means a person must approve each call. Calls wait for their answer.
 
         An entry with a connector and an error means that connector's tools cannot be used now,
         so tools may be missing from the results.
@@ -94,7 +135,9 @@ def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
     async def invoke_tool(tool_id: str, arguments: dict, ctx: Context) -> dict:
         """Call an authorized upstream tool by the exact ID returned by find_tools."""
         try:
-            result = await ctx.request_context.lifespan_context[0].invoke_tool(tool_id, arguments)
+            result = await ctx.request_context.lifespan_context[0].invoke_tool(
+                tool_id, arguments, approve=approver(ctx)
+            )
         except GatewayError as exc:
             raise ToolError(str(exc)) from None
         if result.get("isError"):
@@ -115,9 +158,12 @@ def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
         invokeTools([{tool_id, arguments}]). Each reply is {ok: true, result} or
         {ok: false, error}. Check ok first. Tool output is usually JSON text in
         result.content[0].text. All tools must share one connector.
+        A call that needs approval pauses the code until a person answers, then continues.
         """
         try:
-            result = await ctx.request_context.lifespan_context[1].run(code, tool_ids)
+            result = await ctx.request_context.lifespan_context[1].run(
+                code, tool_ids, approve=approver(ctx)
+            )
         except GatewayError as exc:
             raise ToolError(str(exc)) from None
         return {"result": result}

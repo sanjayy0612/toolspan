@@ -39,6 +39,7 @@ nonpositive values are rejected at startup.
 | `guest_heap_bytes` | 64 MiB | The guest gets an out-of-memory error, or the run fails if a tool reply cannot be stored. |
 | `workflow_timeout_seconds` | 45 | The run fails and its worker is retired. |
 | `queue_timeout_seconds` | 15 | The run fails without starting. Queue time does not count toward the workflow deadline. |
+| `approval_timeout_seconds` | 120 | The call is refused and the script continues. Waiting does not count toward the workflow deadline. |
 | `max_calls` | 16 | `invokeTools` throws an error the workflow can catch. Nothing in that batch is dispatched. The run ends after 16 such refusals. |
 
 Upstream results are measured as ASCII-escaped JSON, so most non-ASCII
@@ -75,9 +76,38 @@ while Toolspan is running, but it cannot add a tool that is not on the list.
 
 A call is repeated at most once, and only when its session was lost, within the
 same 20-second deadline. The upstream may have run the first attempt. This is
-acceptable only because operators allowlist read-only tools. Timeouts, tool
+acceptable only for `read_tools`. Calls to `ask_tools` are never repeated. Timeouts, tool
 errors, protocol errors, and HTTP errors are never retried. Embedded hosts own
 their connections, so none of this applies to them.
+
+## Approval for actions
+
+Tools in a connector's `ask_tools` take real actions, so a person must approve
+every call. The rule applies equally to `invoke_tool` and to calls inside a
+workflow, because both pass through the same check.
+
+- **The script waits in place.** Its worker stays suspended in memory while the
+  person decides, then continues from the same line. Nothing is replayed, so
+  earlier reads and actions do not run again.
+- **The person sees the exact call.** The prompt shows the tool ID and the full
+  arguments, with unusual characters escaped. Those arguments are what runs.
+  Arguments over 4,000 characters are refused without asking.
+- **Anything except an explicit yes refuses the call.** That covers no, a closed
+  prompt, a timeout, and a host that cannot show prompts.
+- **Actions are never retried.** If a connection drops or a call times out, the
+  error says that the action may have happened. If a run fails after an approved
+  action, the error lists the actions it had started.
+
+Limits of this control:
+
+- It covers only calls that pass through Toolspan. An agent with a shell or
+  another connection to the same service can bypass it.
+- The host shows the prompt and returns the answer. A host configured to accept
+  prompts automatically approves for the person.
+- A waiting script keeps one of the two workers. The host's own tool timeout may
+  end the call while the person is deciding, in which case nothing runs.
+- Restarting Toolspan discards a waiting script. It must be run again.
+- Batched actions are asked about one at a time.
 
 ## Verification
 

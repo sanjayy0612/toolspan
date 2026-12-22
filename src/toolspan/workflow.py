@@ -2,11 +2,13 @@
 
 import asyncio
 import json
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from shutil import which
 
+from toolspan.approval import Approver
 from toolspan.gateway import Gateway, GatewayError, rejection_message
 from toolspan.limits import KIB, format_bytes
 
@@ -36,6 +38,42 @@ class Worker:
         await self.process.wait()
 
 
+class Approvals:
+    """Ask for one approval at a time and stop the workflow's clock while a person decides.
+
+    The guest stays suspended in memory, so nothing it already did runs again.
+    """
+
+    def __init__(self, approve: Approver, clock: asyncio.Timeout) -> None:
+        self._approve = approve
+        self._clock = clock
+        self._turn = asyncio.Lock()
+        self._waiting = 0
+        self._left = 0.0
+        self.approved: list[str] = []
+
+    async def approve(self, tool_id: str, arguments: dict) -> bool:
+        answer = await self._approve(tool_id, arguments)
+        if answer is True:
+            self.approved.append(tool_id)
+        return answer
+
+    @asynccontextmanager
+    async def hold(self) -> AsyncIterator[None]:
+        loop = asyncio.get_running_loop()
+        if self._waiting == 0:
+            self._left = self._clock.when() - loop.time()
+            self._clock.reschedule(None)
+        self._waiting += 1
+        try:
+            async with self._turn:
+                yield
+        finally:
+            self._waiting -= 1
+            if self._waiting == 0:
+                self._clock.reschedule(loop.time() + self._left)
+
+
 class WorkflowRunner:
     def __init__(
         self,
@@ -44,10 +82,12 @@ class WorkflowRunner:
         *,
         reuse_workers: bool = True,
         max_runs_per_worker: int = 32,
+        approve: Approver | None = None,
     ) -> None:
         if max_runs_per_worker < 1:
             raise ValueError("Worker rotation limit must be positive.")
         self.gateway = gateway
+        self.approve = approve
         self.limits = gateway.limits
         if timeout is not None:
             self.limits = replace(self.limits, workflow_timeout_seconds=timeout)
@@ -113,7 +153,9 @@ class WorkflowRunner:
         finally:
             self.slots.release()
 
-    async def run(self, code: str, tool_ids: list[str]) -> object:
+    async def run(
+        self, code: str, tool_ids: list[str], *, approve: Approver | None = None
+    ) -> object:
         if not 1 <= len(code.encode()) <= 16 * 1024:
             raise GatewayError("Workflow code must be between 1 byte and 16 KiB.")
         allowed = frozenset(tool_ids)
@@ -122,12 +164,18 @@ class WorkflowRunner:
             raise GatewayError("Select available tool IDs before running a workflow.")
         if len({tool_id.split("/", 1)[0] for tool_id in allowed}) != 1:
             raise GatewayError("A workflow may use one connector.")
+        approvals = None
         try:
-            async with self._slot(), asyncio.timeout(self.limits.workflow_timeout_seconds):
+            async with (
+                self._slot(),
+                asyncio.timeout(self.limits.workflow_timeout_seconds) as clock,
+            ):
+                if approve := approve or self.approve:
+                    approvals = Approvals(approve, clock)
                 worker = await self._lease()
                 reusable = False
                 try:
-                    result = await self._exchange(worker.process, code, allowed)
+                    result = await self._exchange(worker.process, code, allowed, approvals)
                     worker.completed_runs += 1
                     reusable = (
                         self._active
@@ -142,11 +190,22 @@ class WorkflowRunner:
                     else:
                         await worker.close()
         except TimeoutError:
-            raise GatewayError("Workflow exceeded its deadline.") from None
+            error = "Workflow exceeded its deadline."
         except (OSError, ValueError, RecursionError):
-            raise GatewayError("The workflow worker failed.") from None
+            error = "The workflow worker failed."
+        except GatewayError as exc:
+            error = str(exc)
+        if approvals and approvals.approved:
+            # Running the script again would repeat these, so the model must know about them.
+            error += (
+                f" Actions already approved and started in this run: "
+                f"{', '.join(approvals.approved)}. Check them before running it again."
+            )
+        raise GatewayError(error)
 
-    async def _exchange(self, process, code: str, allowed: frozenset[str]) -> object:
+    async def _exchange(
+        self, process, code: str, allowed: frozenset[str], approvals: Approvals | None
+    ) -> object:
         async def send(line: str) -> None:
             process.stdin.write(line.encode() + b"\n")
             await process.stdin.drain()
@@ -201,7 +260,7 @@ class WorkflowRunner:
                 await send(json.dumps({"ok": False, "error": error}))
                 continue
             remaining -= len(calls)
-            replies = await asyncio.gather(*(self._invoke(call) for call in calls))
+            replies = await asyncio.gather(*(self._invoke(call, approvals) for call in calls))
             await send(f'{{"ok": true, "results": [{", ".join(self._fit(replies))}]}}')
         raise GatewayError("Workflow failed. Return a JSON value within the execution limits.")
 
@@ -236,12 +295,14 @@ class WorkflowRunner:
             encoded.append(line)
         return encoded
 
-    async def _invoke(self, call: dict) -> dict:
+    async def _invoke(self, call: dict, approvals: Approvals | None) -> dict:
         try:
             result = await self.gateway.invoke_tool(
                 call["tool_id"],
                 call["arguments"],
                 max_result_bytes=self.limits.guest_result_bytes,
+                approve=approvals and approvals.approve,
+                hold=approvals and approvals.hold(),
             )
         except GatewayError as exc:
             return {"ok": False, "error": str(exc)}

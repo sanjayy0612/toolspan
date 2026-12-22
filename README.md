@@ -132,6 +132,32 @@ return only failures. In the JavaScript body, use `invokeTool(toolId, args)`
 for one call and `invokeTools([{ tool_id, arguments }])` for parallel calls.
 Each reply is `{ok: true, result}` or `{ok: false, error}`.
 
+## Ask before actions
+
+List tools that change something under `ask_tools`. A person must then approve
+every call, **including calls made from inside a script**:
+
+```toml
+[connectors.github]
+read_tools = ["list_pull_requests", "pull_request_read"]
+ask_tools = ["merge_pull_request"]
+```
+
+The script pauses at that line, your agent app shows the exact tool and
+arguments, and the script continues from the same place after the answer. It is
+not restarted, so earlier steps do not run twice. A no, a timeout, or an app
+that cannot show the prompt means the action does not run.
+
+Try it with a fake GitHub that changes nothing real. Register this command as an
+MCP server, then ask your agent to merge the one PR whose checks pass:
+
+```sh
+uv --directory /absolute/path/to/toolspan run --locked python -m examples.approval_server --journal /tmp/toolspan-journal
+```
+
+The journal lists every call that ran. This protects only calls that go through
+Toolspan. [How it works and its limits](docs/security.md#approval-for-actions)
+
 ## Benchmarks
 
 ### Real Codex model usage
@@ -194,7 +220,8 @@ uv run --locked python -m benchmarks.codex_model --pairs 4
 
 ## Status and integration
 
-Toolspan supports **local single-user, read-only workflows**. Live probes
+Toolspan supports **local, single-user workflows**. Tools are read-only unless
+you list them in `ask_tools`. Approval has been tested only with a fake upstream. Live probes
 cover GitHub PRs, Exa web search, and Gmail system-label metadata through
 a host callback. Shared hosting
 requires an OS-enforced isolation boundary and tenant policy. Python hosts
@@ -203,12 +230,12 @@ dispatcher with `toolspan.embedded.open_executor`. That path preserves host
 ownership of credentials and authorization. [Security boundaries](docs/security.md)
 · [Host integration and verification status](docs/host-integration.md)
 
-[Design](docs/design.md) · [Cloudflare comparison](docs/cloudflare-comparison.md)
+[What I learned](docs/findings.md) · [Design](docs/design.md) · [Cloudflare comparison](docs/cloudflare-comparison.md)
 · [Gmail compatibility](docs/gmail-compatibility.md)
 
 ## Development
 
-`src/toolspan/server.py` serves MCP, `connectors.py` keeps upstream sessions
+`src/toolspan/server.py` serves MCP, `approval.py` describes actions for review, `connectors.py` keeps upstream sessions
 alive, `gateway.py` brokers calls, `limits.py` holds the limits,
 `workflow.py` manages the worker pool, and `embedded.py` integrates with
 application-owned connections. Tests live in `tests/` and reproducible
