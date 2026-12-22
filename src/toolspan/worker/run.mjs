@@ -1,11 +1,42 @@
+import { writeSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { newQuickJSAsyncWASMModule } from "quickjs-emscripten";
+import {
+  newQuickJSAsyncWASMModuleFromVariant,
+  newVariant,
+  RELEASE_ASYNC,
+} from "quickjs-emscripten";
 
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 const lines = input[Symbol.asyncIterator]();
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
 
-const module = await newQuickJSAsyncWASMModule();
+// QuickJS's own memory limit stops one large allocation but does not add up small ones in this
+// build. The WASM memory maximum bounds the total. The module's first 16 MiB is its baseline.
+const HEAP_BYTES = Number(process.argv[2]);
+const BASE_PAGES = 256;
+const wasmMemory = new WebAssembly.Memory({
+  initial: BASE_PAGES,
+  maximum: BASE_PAGES + Math.ceil(HEAP_BYTES / 65536),
+});
+const module = await newQuickJSAsyncWASMModuleFromVariant(
+  newVariant(RELEASE_ASYNC, { wasmMemory }),
+);
+
+// The library does not check for failed allocations and would write through a null pointer,
+// corrupting the module. End the worker with a clear error instead.
+const wasm = module.getFFI().module;
+const malloc = wasm._malloc;
+wasm._malloc = (size) => {
+  const pointer = malloc(size);
+  if (!pointer) {
+    const message = "The guest heap is full. Request less data or keep less of it.";
+    writeSync(1, JSON.stringify({ kind: "error", message }) + "\n");
+    process.exit(1);
+  }
+  return pointer;
+};
+// Suspending the guest during a call needs its own unchecked allocation of about 80 KiB.
+const SUSPEND_RESERVE = 256 * 1024;
 
 const MAX_ERROR = 500;
 const PRELUDE = `
@@ -67,10 +98,11 @@ async function run(request) {
   const vm = module.newContext();
   try {
     const deadline = performance.now() + request.timeout_ms;
-    vm.runtime.setMemoryLimit(8 * 1024 * 1024);
+    vm.runtime.setMemoryLimit(HEAP_BYTES);
     vm.runtime.setMaxStackSize(256 * 1024);
     vm.runtime.setInterruptHandler(() => performance.now() >= deadline);
     const bridge = vm.newAsyncifiedFunction("broker", async (payload) => {
+      wasm._free(wasm._malloc(SUSPEND_RESERVE));
       send({ kind: "calls", payload: vm.getString(payload) });
       const response = await lines.next();
       return vm.newString(response.value);
@@ -105,8 +137,9 @@ async function run(request) {
         const outcome = vm.getString(result);
         const payload = outcome.slice(1);
         if (outcome[0] !== "R") return explain(payload, request.code);
-        if (Buffer.byteLength(payload) > 65536) {
-          return { kind: "error", message: "The workflow result exceeds 64 KiB. Return less data." };
+        if (Buffer.byteLength(payload) > request.result_bytes) {
+          const limit = request.result_limit;
+          return { kind: "error", message: `The workflow result exceeds ${limit}. Return less data.` };
         }
         return { kind: "result", payload };
       } finally {
