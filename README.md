@@ -1,5 +1,7 @@
 # Toolspan
 
+![Toolspan logo](docs/brand/toolspan-logo.png)
+
 A self-hosted Python gateway for existing MCP tools with direct calls and
 sandboxed JavaScript workflows.
 
@@ -23,7 +25,8 @@ The initial catalog is refreshed when the process restarts.
 - `src/toolspan/server.py` handles MCP transports, operator config, and process lifecycle.
 - `src/toolspan/gateway.py` handles catalog search, allowlists, schema validation,
   deadlines, and result limits.
-- `tests/` verifies the gateway through fixture connectors.
+- `src/toolspan/workflow.py` manages workflow budgets, worker leases, and broker calls.
+- `tests/` verifies protocol, security boundaries, and worker lifecycle.
 - `docs/design.md` records the build plan and performance hypotheses.
 
 Run checks with `uv run --locked ruff check .` and `uv run --locked pytest`.
@@ -45,19 +48,23 @@ if (!reply.ok) throw new Error(reply.error);
 return JSON.parse(reply.result.content[0].text).map((pr) => pr.number);
 ```
 
-The current worker uses a fresh QuickJS/WASM context and a disposable Node
-process with restricted file access and an empty environment. Each run uses one
-connector, with a deadline and limits on memory, calls, and response sizes.
-Deploy this milestone for local single-user use. Shared hosting requires an
-additional OS isolation boundary and a review of tenant policy.
+Toolspan keeps up to two worker processes warm. Each gets one run at a time
+and creates a fresh QuickJS runtime and context for that run. It retires a
+worker after 32 successful runs, and discards it immediately on a failed
+execution or timeout. Workflows use one connector with a deadline and limits
+on guest memory, calls, and result size.
+
+This release is for local single-user use. Connector credentials stay in the
+Python gateway. Shared deployment requires OS-enforced isolation and tenant
+policy. See [security boundaries and deployment gates](docs/security.md).
 
 ## Benchmark
 
-Run `uv run --locked python -m benchmarks.github_prs` for the fixture, or pass
-`--config toolspan.toml` and choose a repository with open PRs for live GitHub MCP.
-Both modes use the same call broker, tool scope, and parallel check lookups.
-The benchmark uses a fixed workflow and reports local timings and comparable
-response sizes. Model generation, token usage, and model turns are separate
-measurements.
+Run `uv run --locked python -m benchmarks.github_prs --runs 24` for the fixture,
+or pass `--config toolspan.toml --runs 6` for live GitHub MCP. Set `--owner` and
+`--repo` to choose a repository with open PRs.
 
-See [the first PR benchmark results](docs/pr-benchmark.md).
+The benchmark compares parallel direct calls, cold QuickJS workers, and warm
+workers. It verifies equal summaries and reports p50, p95, paired differences,
+and result bytes. The results exclude model generation, turns, and tokens.
+See [benchmark results](docs/pr-benchmark.md).

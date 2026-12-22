@@ -53,8 +53,8 @@ async def connect_gateway(config_path: Path):
 def build_server(config_path: Path) -> FastMCP:
     @asynccontextmanager
     async def lifespan(_server):
-        async with connect_gateway(config_path) as gateway:
-            yield gateway, WorkflowRunner(gateway)
+        async with connect_gateway(config_path) as gateway, WorkflowRunner(gateway) as runner:
+            yield gateway, runner
 
     server = FastMCP("Toolspan", lifespan=lifespan)
 

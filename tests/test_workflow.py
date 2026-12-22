@@ -66,3 +66,95 @@ def test_workflow_enforces_deadline_and_can_run_again():
         assert await workflow.run("return 42;", [TOOL]) == 42
 
     asyncio.run(scenario())
+
+
+def test_warm_worker_starts_fresh_context_rotates_and_closes():
+    async def scenario():
+        gateway = (await runner()).gateway
+        async with WorkflowRunner(gateway, max_runs_per_worker=2) as workflow:
+            assert await workflow.run("globalThis.marker = 42; return marker;", [TOOL]) == 42
+            first = workflow._idle[0]
+            assert first.completed_runs == 1
+            assert await workflow.run("return typeof marker;", [TOOL]) == "undefined"
+            assert first.completed_runs == 2
+            assert first.process.returncode is not None
+            assert await workflow.run("return 7;", [TOOL]) == 7
+            replacement = workflow._idle[0]
+            assert replacement.process.pid != first.process.pid
+        assert replacement.process.returncode is not None
+
+    asyncio.run(scenario())
+
+
+def test_warm_worker_is_reaped_on_timeout_and_not_reused():
+    async def scenario():
+        async with await runner(timeout=1) as workflow:
+            await workflow.run("return 1;", [TOOL])
+            expired = workflow._idle[0]
+            with pytest.raises(GatewayError, match="deadline"):
+                await workflow.run("while (true) {}", [TOOL])
+            assert expired.process.returncode is not None
+            assert await workflow.run("return 2;", [TOOL]) == 2
+            assert workflow._idle[0].process.pid != expired.process.pid
+
+    asyncio.run(scenario())
+
+
+def test_workflow_scope_is_checked_before_partial_batch_dispatch():
+    async def scenario():
+        async with await runner() as workflow:
+            upstream = workflow.gateway.sessions["github"]
+
+            async def unexpected_call(*args):
+                pytest.fail("An invalid batch must not dispatch any of its calls.")
+
+            upstream.call_tool = unexpected_call
+            with pytest.raises(GatewayError, match="outside its scope"):
+                await workflow.run(
+                    """
+                    return invokeTools([
+                      {tool_id: "github/read_pr", arguments: {number: 1}},
+                      {tool_id: "github/write_pr", arguments: {}},
+                    ]);
+                    """,
+                    [TOOL],
+                )
+
+    asyncio.run(scenario())
+
+
+def test_cancellation_retires_worker_during_upstream_call():
+    async def scenario():
+        async with await runner() as workflow:
+            await workflow.run("return 1;", [TOOL])
+            cancelled_worker = workflow._idle[0]
+            started = asyncio.Event()
+
+            async def pending_call(*args):
+                started.set()
+                await asyncio.Future()
+
+            workflow.gateway.sessions["github"].call_tool = pending_call
+            run = asyncio.create_task(
+                workflow.run('return invokeTool("github/read_pr", {number: 1});', [TOOL])
+            )
+            await asyncio.wait_for(started.wait(), timeout=2)
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+            assert cancelled_worker.process.returncode is not None
+            assert await workflow.run("return 2;", [TOOL]) == 2
+
+    asyncio.run(scenario())
+
+
+def test_exited_idle_worker_is_replaced_before_next_run():
+    async def scenario():
+        async with await runner() as workflow:
+            await workflow.run("return 1;", [TOOL])
+            dead_worker = workflow._idle[0]
+            await dead_worker.close()
+            assert await workflow.run("return 2;", [TOOL]) == 2
+            assert workflow._idle[0].process.pid != dead_worker.process.pid
+
+    asyncio.run(scenario())

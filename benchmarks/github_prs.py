@@ -3,6 +3,8 @@
 import argparse
 import asyncio
 import json
+from itertools import permutations
+from math import ceil
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -111,42 +113,69 @@ async def compare(gateway: Gateway, args) -> None:
         f"const query = {json.dumps(query)}, listId = {json.dumps(LIST)}, "
         f"checkId = {json.dumps(CHECK)}, failures = {json.dumps(FAILURES)};\n" + SCRIPT
     )
-    runner = WorkflowRunner(gateway)
-    timings = {"direct": [], "workflow": []}
-    output_sizes = {"direct": [], "workflow": []}
+    modes = ("direct", "cold_workflow", "warm_workflow")
+    schedules = tuple(permutations(modes))
+    # Across each six rounds, every mode leads, follows, and finishes twice.
+    timings = {mode: [] for mode in modes}
+    output_sizes = {mode: [] for mode in modes}
     counts = []
+    differences = {"warm_minus_direct": [], "warm_minus_cold": []}
 
-    async def workflow():
+    async def workflow(runner):
         result = await runner.run(code, [LIST, CHECK])
         return result, len(json.dumps(result).encode()), None
 
-    for index in range(args.runs):
-        results = {}
-        modes = [("direct", lambda: direct(gateway, query)), ("workflow", workflow)]
-        if index % 2:
-            modes.reverse()
-        for mode, operation in modes:
-            started = perf_counter()
-            result, size, calls = await operation()
-            timings[mode].append(round((perf_counter() - started) * 1000, 2))
-            output_sizes[mode].append(size)
-            results[mode] = result
-            if calls is not None:
-                counts.append(calls)
-        if results["direct"] != results["workflow"]:
-            raise RuntimeError("Direct and workflow outputs differ.")
+    async with (
+        WorkflowRunner(gateway, reuse_workers=False) as cold,
+        WorkflowRunner(gateway, reuse_workers=True) as warm,
+    ):
+        await workflow(warm)
+        operations = {
+            "direct": lambda: direct(gateway, query),
+            "cold_workflow": lambda: workflow(cold),
+            "warm_workflow": lambda: workflow(warm),
+        }
+        for index in range(args.runs):
+            results = {}
+            elapsed = {}
+            for mode in schedules[index % len(schedules)]:
+                started = perf_counter()
+                result, size, calls = await operations[mode]()
+                elapsed[mode] = (perf_counter() - started) * 1000
+                timings[mode].append(elapsed[mode])
+                output_sizes[mode].append(size)
+                results[mode] = result
+                if calls is not None:
+                    counts.append(calls)
+            if not results["direct"] == results["cold_workflow"] == results["warm_workflow"]:
+                raise RuntimeError("Direct, cold and warm workflow summaries differ.")
+            differences["warm_minus_direct"].append(elapsed["warm_workflow"] - elapsed["direct"])
+            differences["warm_minus_cold"].append(
+                elapsed["warm_workflow"] - elapsed["cold_workflow"]
+            )
 
     print(
         json.dumps(
             {
                 "upstream": "github_mcp" if args.config else "fixture",
                 "paired_runs": args.runs,
+                "warmup_runs_excluded": 1,
                 "upstream_calls_per_direct_run": counts,
-                "median_ms": {name: median(values) for name, values in timings.items()},
-                "samples_ms": timings,
+                "p50_ms": {name: round(median(values), 2) for name, values in timings.items()},
+                "p95_ms": {
+                    name: round(sorted(values)[ceil(len(values) * 0.95) - 1], 2)
+                    for name, values in timings.items()
+                },
+                "median_paired_difference_ms": {
+                    name: round(median(values), 2) for name, values in differences.items()
+                },
+                "samples_ms": {
+                    name: [round(value, 2) for value in values] for name, values in timings.items()
+                },
                 "median_result_bytes_to_host": {
                     name: median(values) for name, values in output_sizes.items()
                 },
+                "excludes": ["model generation", "model turns", "token usage", "MCP envelopes"],
             },
             indent=2,
         )
@@ -172,7 +201,7 @@ if __name__ == "__main__":
     parser.add_argument("--owner", default="github")
     parser.add_argument("--repo", default="github-mcp-server")
     parser.add_argument("--prs", type=int, choices=range(1, 9), default=4)
-    parser.add_argument("--runs", type=int, default=10)
+    parser.add_argument("--runs", type=int, default=12)
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")

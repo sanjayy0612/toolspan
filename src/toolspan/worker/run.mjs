@@ -1,14 +1,14 @@
 import { createInterface } from "node:readline";
-import { newAsyncContext } from "quickjs-emscripten";
+import { newQuickJSAsyncWASMModule } from "quickjs-emscripten";
 
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 const lines = input[Symbol.asyncIterator]();
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
 
-try {
-  const { value } = await lines.next();
-  const request = JSON.parse(value);
-  const vm = await newAsyncContext();
+const module = await newQuickJSAsyncWASMModule();
+
+async function run(request) {
+  const vm = module.newContext();
   try {
     const deadline = performance.now() + request.timeout_ms;
     vm.runtime.setMemoryLimit(8 * 1024 * 1024);
@@ -39,15 +39,15 @@ try {
     const evaluation = await vm.evalCodeAsync(source, "workflow.js");
     if (evaluation.error) {
       evaluation.error.dispose();
-      send({ kind: "error" });
+      return { kind: "error" };
     } else {
       const result = evaluation.value;
       try {
         if (vm.typeof(result) !== "string") {
-          send({ kind: "error" });
+          return { kind: "error" };
         } else {
           const payload = vm.getString(result);
-          send(Buffer.byteLength(payload) <= 65536 ? { kind: "result", payload } : { kind: "error" });
+          return Buffer.byteLength(payload) <= 65536 ? { kind: "result", payload } : { kind: "error" };
         }
       } finally {
         result.dispose();
@@ -56,8 +56,17 @@ try {
   } finally {
     vm.dispose();
   }
+}
+
+try {
+  for (;;) {
+    const { value, done } = await lines.next();
+    if (done) break;
+    // Send the terminal response only after the guest has been disposed.
+    send(await run(JSON.parse(value)));
+  }
 } catch {
-  send({ kind: "error" });
+  process.exitCode = 1;
 } finally {
   input.close();
   process.stdin.destroy();
