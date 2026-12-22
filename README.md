@@ -1,4 +1,8 @@
-# <img src="docs/brand/toolspan-icon.png" alt="" width="40" height="40"> Toolspan
+<p align="center">
+  <img src="docs/brand/toolspan-icon.png" alt="" width="160" height="160">
+</p>
+
+<h1 align="center">Toolspan</h1>
 
 **Run a multi-step MCP workflow in one agent tool call.** Toolspan runs
 model-written JavaScript in a local QuickJS/WASM worker, routes every call
