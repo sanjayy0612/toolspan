@@ -50,7 +50,7 @@ class Gateway:
                     seen.add(cursor)
         self.catalog = catalog
 
-    def search(self, query: str, limit: int = 5) -> list[dict]:
+    def find_tools(self, query: str, limit: int = 5) -> list[dict]:
         terms = set(re.findall(r"[^\W_]+", query.casefold()))
         if not terms:
             return []
@@ -70,7 +70,7 @@ class Gateway:
             for _, tool_id, tool in sorted(matches)[:limit]
         ]
 
-    async def call(self, tool_id: str, arguments: dict) -> dict:
+    async def invoke_tool(self, tool_id: str, arguments: dict) -> dict:
         tool = self.catalog.get(tool_id)
         if tool is None:
             raise GatewayError("Tool is unavailable or outside the configured allowlist.")

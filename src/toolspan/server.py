@@ -54,19 +54,19 @@ def build_server(config_path: Path) -> FastMCP:
     server = FastMCP("Toolspan", lifespan=lifespan)
 
     @server.tool()
-    def search(
+    def find_tools(
         query: Annotated[str, Field(min_length=1, max_length=256)],
         ctx: Context,
         limit: Annotated[int, Field(ge=1, le=10)] = 5,
     ) -> list[dict]:
         """Search the configured tool catalog and return matching tool IDs and input schemas."""
-        return ctx.request_context.lifespan_context.search(query, limit)
+        return ctx.request_context.lifespan_context.find_tools(query, limit)
 
     @server.tool()
-    async def call(tool_id: str, arguments: dict, ctx: Context) -> dict:
-        """Call an authorized upstream tool by the exact ID returned by search."""
+    async def invoke_tool(tool_id: str, arguments: dict, ctx: Context) -> dict:
+        """Call an authorized upstream tool by the exact ID returned by find_tools."""
         try:
-            result = await ctx.request_context.lifespan_context.call(tool_id, arguments)
+            result = await ctx.request_context.lifespan_context.invoke_tool(tool_id, arguments)
         except GatewayError as exc:
             raise ToolError(str(exc)) from None
         if result.get("isError"):

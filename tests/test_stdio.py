@@ -21,11 +21,11 @@ def test_stdio_server_registers_and_invokes_tools(tmp_path):
         ):
             await session.initialize()
             catalog = await session.list_tools()
-            assert {tool.name for tool in catalog.tools} == {"search", "call"}
-            search = await session.call_tool("search", {"query": "pull requests"})
+            assert {tool.name for tool in catalog.tools} == {"find_tools", "invoke_tool"}
+            search = await session.call_tool("find_tools", {"query": "pull requests"})
             assert not search.isError
             denied = await session.call_tool(
-                "call", {"tool_id": "github/merge_pull_request", "arguments": {}}
+                "invoke_tool", {"tool_id": "github/merge_pull_request", "arguments": {}}
             )
             assert denied.isError
 

@@ -30,8 +30,8 @@ Use an MCP SDK behind a narrow adapter. Discover tools through paginated tools/l
 
 ## First implementation contract
 
-- `search(query)` returns bounded tool descriptions with qualified IDs, relevant input schemas, and a catalog version. Scope cached views to connector configuration and caller permissions.
-- `execute({ code, catalogVersion })` runs JavaScript with an async `call(toolId, args)` bridge. Bind identity, the tool subset and budgets on the trusted side. Return a rediscovery error if the caller's schema snapshot is stale.
+- `find_tools(query)` returns bounded tool descriptions with qualified IDs, relevant input schemas, and a catalog version. Scope cached views to connector configuration and caller permissions.
+- The planned `run_workflow` tool runs JavaScript with an async `call(toolId, args)` bridge. Bind identity, the tool subset and budgets on the trusted side. Return a rediscovery error if the caller's schema snapshot is stale.
 - Return the compact final result and a trace ID to the host. Keep model selection and the model conversation in the host. A standards-compatible connector should require endpoint or process configuration and authorization settings. Record any exceptions in the compatibility matrix.
 
 ## Trust boundary

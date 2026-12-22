@@ -12,7 +12,7 @@ direct-call baseline for read-only GitHub workflows.
 4. Configure your MCP host to launch `uv --directory /path/to/toolspan run toolspan --config toolspan.toml`
    over stdio.
 
-Use `search` to find authorized tools and `call` to invoke one. Each upstream
+Use `find_tools` to discover authorized tools and `invoke_tool` to invoke one. Each upstream
 connection is configured by an operator. The allowlist governs discovery and
 invocation. Choose audited read-only tools and restrict the token upstream.
 The initial catalog is refreshed when the process restarts.
@@ -27,5 +27,4 @@ The initial catalog is refreshed when the process restarts.
 
 Run checks with `uv run --locked ruff check .` and `uv run --locked pytest`.
 
-This milestone is a local, single-user direct gateway. The isolated execution
-runner, cross-connector workflows, OAuth, and performance benchmark are planned.
+This milestone is a local, single-user direct gateway. The sandboxed `run_workflow` tool, cross-connector workflows, OAuth, and performance benchmark are planned.

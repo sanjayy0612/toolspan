@@ -41,15 +41,15 @@ def test_discover_search_and_call():
         gateway = Gateway({"github": upstream}, {"github": frozenset({LIST_PULLS.name})})
         await gateway.discover()
         assert upstream.pages == [None, "next"]
-        assert [match["id"] for match in gateway.search("open pull requests")] == [
+        assert [match["id"] for match in gateway.find_tools("open pull requests")] == [
             "github/list_pull_requests"
         ]
-        assert gateway.search("merge") == []
+        assert gateway.find_tools("merge") == []
         with pytest.raises(GatewayError, match="allowlist"):
-            await gateway.call("github/merge_pull_request", {})
+            await gateway.invoke_tool("github/merge_pull_request", {})
         with pytest.raises(GatewayError, match="input schema"):
-            await gateway.call("github/list_pull_requests", {"owner": 42})
-        result = await gateway.call("github/list_pull_requests", {"owner": "octocat"})
+            await gateway.invoke_tool("github/list_pull_requests", {"owner": 42})
+        result = await gateway.invoke_tool("github/list_pull_requests", {"owner": "octocat"})
         assert result["content"][0]["text"] == "ok"
         assert upstream.calls == [("list_pull_requests", {"owner": "octocat"})]
 
@@ -63,6 +63,6 @@ def test_oversize_result_is_rejected():
         gateway = Gateway({"github": upstream}, {"github": frozenset({LIST_PULLS.name})})
         await gateway.discover()
         with pytest.raises(GatewayError, match="size limit"):
-            await gateway.call("github/list_pull_requests", {"owner": "octocat"})
+            await gateway.invoke_tool("github/list_pull_requests", {"owner": "octocat"})
 
     asyncio.run(scenario())
