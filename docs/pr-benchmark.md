@@ -1,5 +1,32 @@
 # GitHub PR workflow benchmark
 
+## Earlier Codex comparison with a hinted tool
+
+**These figures do not describe the shipped interface.** The Toolspan path used
+one `run_workflow` tool with a custom description, skipped tool discovery, and
+was given the tool IDs and response shapes. See the
+[current harness and results](host-integration.md#codex-model-benchmark).
+
+In the latest control pair, two fresh Codex sessions used `gpt-6-luna` at low
+reasoning effort to check the first two open PRs in `github/github-mcp-server`.
+Both paths used the same Codex-owned read-only GitHub MCP connection. Each
+made three upstream calls and returned the same verified answer, with no tool
+errors. Wall time includes Codex thread creation and the measured turn.
+GitHub connection setup and reference verification ran before the timer.
+
+| Path | Model-facing tool calls | Input tokens | Cached input subset | Output tokens | Total tokens | Wall time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct GitHub tools | 3 | 12,132 | 8,261 | 143 | 12,275 | 13.47 s |
+| Embedded Toolspan | 1 | 1,205 | 0 | 240 | 1,445 | 13.55 s |
+
+Toolspan used **88.2% fewer reported tokens**. Excluding cached input leaves
+4,014 direct tokens and 1,445 Toolspan tokens, a 64.0% reduction. Neither
+calculation applies provider pricing. Toolspan took 0.08 s longer in this pair.
+An [earlier control pair](host-integration.md#control-pair-with-no-rejected-calls)
+also showed a token reduction, with a different latency outcome.
+
+## Worker overhead without a model
+
 Both paths list four open PRs and fetch the first page of CI check runs for
 each PR. Both use the same broker and parallel check lookups. The benchmark
 alternates execution order and requires equal summaries for each pair. Each

@@ -8,9 +8,9 @@
 model-written JavaScript in a local QuickJS/WASM worker, routes every call
 through the same policy as a direct call, and returns the JSON the agent needs.
 
-In one controlled Codex trial, a GitHub PR scan used **1,423 tokens with
-Toolspan versus 12,275 with direct tools**. Both returned the same answer and
-made the same three calls to GitHub. [Method and results](#benchmarks)
+It helps when a task needs many tool calls but a small answer, such as "which
+open PRs have failing checks?" For a single lookup, calling the tool directly
+is cheaper. [Results, including where it loses](#benchmarks)
 
 ## How it works
 
@@ -23,19 +23,21 @@ Agent ── stdio MCP ── Toolspan broker ── Streamable HTTP ── upst
 
 | Tool | Use it to |
 | --- | --- |
-| `find_tools` | Discover allowed tools and their input schemas. |
+| `find_tools` | Discover allowed tools, their input schemas, and the fields they return. |
 | `invoke_tool` | Call one upstream tool and see its full response. |
 | `run_workflow` | Run a JavaScript function body that calls allowed tools and returns JSON. |
 
 The broker validates arguments and enforces the operator's allowlist. It keeps
 connector credentials in Python. Workflows use one connector per run and have
-limits on time, guest memory, call count, and response sizes. Warm workers reuse
+limits on time, guest memory, call count, and response sizes. A workflow can read
+up to 2 MiB per tool result, while the model receives at most 64 KiB. Change the
+defaults in [`[limits]`](docs/security.md#limits). Warm workers reuse
 the Node process and WASM module. Every run gets a fresh QuickJS runtime and
 context.
 
 ## Quick start
 
-Install Python 3.12+, uv, and Node.js 22+. From a Toolspan checkout:
+Install Python 3.12+, uv, and Node.js 22.13+. From a Toolspan checkout:
 
 ```sh
 uv sync --locked
@@ -134,20 +136,23 @@ Each reply is `{ok: true, result}` or `{ok: false, error}`.
 
 ### Real Codex model usage
 
-The control pair scanned two PRs through the same Codex-owned GitHub
-connection. Both paths completed without tool errors, returned the expected
-answer, and made one listing and two check-run calls.
+`gpt-6-luna` at low effort scanned four PRs on a pinned fixture, four times with
+GitHub's two PR tools and four times with Toolspan's three shipped tools. Both
+got the same prompt, with no hints about tools or response shapes.
 
-| Path | Agent tool calls | Input tokens | Cached input subset | Output tokens | Total tokens | Wall time |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Direct | 3 | 12,132 | 8,261 | 143 | 12,275 | 14.51 s |
-| Toolspan | 1 | 1,194 | 0 | 229 | 1,423 | 12.71 s |
+| | Direct tools | Toolspan |
+| --- | ---: | ---: |
+| Correct answers | 4 of 4 | 4 of 4 |
+| Median total tokens | 33,818 | 9,782 |
+| Token range | 33,818 in every run | 5,851 to 79,543 |
+| Median tokens, excluding cached input | 12,247 | 4,942 |
+| Failed tool calls | 0 | 3 |
 
-This is **88.4% fewer reported total tokens** for the control task. Removing
-cached input from both totals gives **64.5% fewer tokens**. These are usage
-counts, with no pricing model applied. A single control pair cannot establish
-a general latency or cost advantage. See the other trials, including rejected
-calls and an exploratory failure, in [host integration](docs/host-integration.md#codex-model-benchmark).
+**The saving is large but not reliable.** The median run used 71% fewer tokens.
+One Toolspan run used 2.4 times as many as direct calls, after its first script
+failed and it inspected the data call by call. Four pairs on one task cannot
+show a general rate, a billing saving, or a latency advantage.
+[Method and every run](docs/host-integration.md#codex-model-benchmark)
 
 ### Worker overhead without a model
 
@@ -163,11 +168,17 @@ sample did not establish a speedup over parallel direct calls. Read the
 
 ### Replay estimates
 
-Fixed transcripts tokenized with `o200k_base` estimated **8,180 → 2,938
-tokens** for a live-payload two-PR scan, but **2,278 → 2,743** for a live
-single lookup, each compared with a narrow native direct baseline. These
-estimates omit provider serialization, system prompts, reasoning, retries, and
-cache behavior. [Replay method and results](docs/host-integration.md#token-estimate)
+A scripted replay sends the shipped tool definitions and replies through the
+`o200k_base` tokenizer, without a model. Each row compares against a narrow
+native baseline that exposes only the two tools the task needs.
+
+| Task on the pinned fixture | Direct tools | Toolspan |
+| --- | ---: | ---: |
+| Scan four PRs for failing checks | 19,702 | 6,174 |
+| Look up one PR's checks | 6,866 | 11,302 |
+
+These estimates omit system prompts, reasoning, retries, and caching.
+[Replay method](docs/host-integration.md#token-estimate)
 
 ```sh
 uv run --locked python -m benchmarks.github_prs --runs 24
@@ -175,7 +186,10 @@ uv run --locked python -m benchmarks.host_tokens
 
 # Live GitHub runs require TOOLSPAN_GITHUB_TOKEN in the environment.
 uv run --locked python -m benchmarks.github_prs --config toolspan.toml --prs 2 --runs 6
-uv run --locked python -m benchmarks.codex_model --pairs 2
+uv run --locked python -m benchmarks.codex_model --live --pairs 4
+
+# Spends Codex model usage. Uses the pinned fixture, no GitHub token needed.
+uv run --locked python -m benchmarks.codex_model --pairs 4
 ```
 
 ## Status and integration
@@ -194,7 +208,8 @@ ownership of credentials and authorization. [Security boundaries](docs/security.
 
 ## Development
 
-`src/toolspan/server.py` serves MCP, `gateway.py` brokers calls,
+`src/toolspan/server.py` serves MCP, `connectors.py` keeps upstream sessions
+alive, `gateway.py` brokers calls, `limits.py` holds the limits,
 `workflow.py` manages the worker pool, and `embedded.py` integrates with
 application-owned connections. Tests live in `tests/` and reproducible
 experiments live in `benchmarks/`.
@@ -203,3 +218,8 @@ experiments live in `benchmarks/`.
 uv run --locked ruff check .
 uv run --locked pytest
 ```
+
+## License
+
+Copyright © 2026 sanjayy0612. Toolspan is licensed under the
+[Apache License 2.0](LICENSE).

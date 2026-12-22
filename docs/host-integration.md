@@ -164,7 +164,35 @@ Limits of the harness:
   at the start.
 - One task with two upstream tools does not represent large tool catalogs.
 
-No model results have been recorded with this harness yet.
+### Results on the pinned fixture
+
+Recorded on 2026-12-22 with `gpt-6-luna`, low effort and `--pairs 4`. All eight
+runs returned the correct answer.
+
+| | Direct tools | Toolspan |
+| --- | ---: | ---: |
+| Correct answers | 4 of 4 | 4 of 4 |
+| Median total tokens | 33,818 | 9,782 |
+| Token range | 33,818 in every run | 5,851 to 79,543 |
+| Median tokens, excluding cached input | 12,247 | 4,942 |
+| Failed tool calls | 0 | 3 |
+
+| Pair | Arm | Total tokens | Cached input (subset) | Output | Agent tool calls | Failed calls | Wall time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Direct | 33,818 | 21,571 | 275 | 5 | 0 | 70.32 s |
+| 1 | Toolspan | 79,543 | 51,286 | 592 | 7 | 1 | 41.13 s |
+| 2 | Toolspan | 8,816 | 4,851 | 513 | 3 | 1 | 28.40 s |
+| 2 | Direct | 33,818 | 21,571 | 275 | 5 | 0 | 103.33 s |
+| 3 | Direct | 33,818 | 21,571 | 275 | 5 | 0 | 60.59 s |
+| 3 | Toolspan | 10,748 | 4,829 | 467 | 3 | 1 | 28.00 s |
+| 4 | Toolspan | 5,851 | 2,320 | 326 | 2 | 0 | 10.56 s |
+| 4 | Direct | 33,818 | 21,571 | 275 | 5 | 0 | 20.97 s |
+
+Three of the four Toolspan runs had a script fail first. In pairs 2 and 3 it
+tried to return more than 64 KiB and the model corrected it on the next call. In
+pair 1 it read a field that did not exist, and the model then used seven tool
+calls. The network was unstable during these runs, so do not compare the wall
+times.
 
 ### Earlier results with a hinted, single-tool surface
 
