@@ -22,8 +22,7 @@ from mcp.types import (
     ToolListChangedNotification,
 )
 
-from toolspan import gateway
-from toolspan.gateway import Gateway, GatewayError
+from toolspan.gateway import OUTCOME_UNKNOWN, Gateway, GatewayError
 from toolspan.limits import Limits
 
 logger = logging.getLogger(__name__)
@@ -41,6 +40,7 @@ class ConnectorConfig:
     name: str
     url: str = field(repr=False)
     read_tools: frozenset[str]
+    ask_tools: frozenset[str] = frozenset()
     headers: dict[str, str] = field(default_factory=dict, repr=False)
     token_env: str | None = None
 
@@ -202,13 +202,15 @@ class Connector:
         return await self._request(lambda session: session.list_tools(cursor=cursor))
 
     async def call_tool(self, name: str, arguments: dict) -> CallToolResult:
-        return await self._request(lambda session: session.call_tool(name, arguments))
+        action = name in self.config.ask_tools
+        return await self._request(lambda session: session.call_tool(name, arguments), action)
 
-    async def _request[T](self, send: Callable[[ClientSession], Awaitable[T]]) -> T:
+    async def _request[T](
+        self, send: Callable[[ClientSession], Awaitable[T]], action: bool = False
+    ) -> T:
         # Retry once, and only when the session is known to be lost. The upstream may already
-        # have run the first attempt. That is safe because operators allowlist read-only tools.
-        # Writes would need idempotency rules before they could take this path.
-        for retries_left in (1, 0):
+        # have run the first attempt. That is safe for read_tools and never done for actions.
+        for retries_left in (0,) if action else (1, 0):
             await self.settle()
             if problem := self.problem:
                 raise GatewayError(problem)
@@ -220,7 +222,10 @@ class Connector:
                 self._withdraw(link)
                 if not (retries_left and lost.retryable):
                     break
-        raise GatewayError(f"Connector '{self.config.name}' lost its connection during the call.")
+        unknown = f" {OUTCOME_UNKNOWN}" if action else ""
+        raise GatewayError(
+            f"Connector '{self.config.name}' lost its connection during the call.{unknown}"
+        )
 
     def _withdraw(self, link: Link) -> None:
         if self._link is link:
@@ -338,19 +343,6 @@ class ConnectorGateway(Gateway):
                 if problem := self.sessions[name].problem:
                     raise GatewayError(problem)
 
-    async def invoke_tool(
-        self, tool_id: str, arguments: dict, *, max_result_bytes: int | None = None
-    ) -> dict:
-        # One deadline covers waiting for the connection, the call and its possible retry.
-        try:
-            async with asyncio.timeout(gateway.CALL_TIMEOUT):
-                await self.prepare([tool_id])
-                return await super().invoke_tool(
-                    tool_id, arguments, max_result_bytes=max_result_bytes
-                )
-        except TimeoutError:
-            raise GatewayError("The upstream call timed out.") from None
-
 
 @asynccontextmanager
 async def open_connectors(
@@ -362,6 +354,7 @@ async def open_connectors(
         connectors,
         {name: connector.config.read_tools for name, connector in connectors.items()},
         limits,
+        {name: connector.config.ask_tools for name, connector in connectors.items()},
     )
     tasks = [
         asyncio.create_task(connector.supervise(partial(host.refresh, name)))

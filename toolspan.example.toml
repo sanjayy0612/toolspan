@@ -2,6 +2,9 @@
 url = "https://api.githubcopilot.com/mcp/"
 token_env = "TOOLSPAN_GITHUB_TOKEN"
 read_tools = ["list_pull_requests", "pull_request_read"]
+# Tools that change something. A person must approve each call. Actions also need a
+# credential and an upstream that allow writes, so this read-only example has none.
+# ask_tools = ["merge_pull_request"]
 headers = { "X-MCP-Readonly" = "true", "X-MCP-Toolsets" = "pull_requests" }
 
 # Optional. These are the defaults. Omit any key to keep its default.
@@ -12,4 +15,5 @@ headers = { "X-MCP-Readonly" = "true", "X-MCP-Toolsets" = "pull_requests" }
 # guest_heap_bytes = 67108864     # QuickJS guest heap, per worker
 # workflow_timeout_seconds = 45   # Execution, after a worker is free
 # queue_timeout_seconds = 15      # Waiting for one of the two workers
+# approval_timeout_seconds = 120  # Waiting for a person to answer
 # max_calls = 16                  # Tool calls per workflow

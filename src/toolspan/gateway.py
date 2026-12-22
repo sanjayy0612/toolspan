@@ -1,10 +1,12 @@
 """Read-only MCP discovery and invocation through an operator allowlist."""
 
 import asyncio
+import copy
 import json
 import logging
 import re
 from collections.abc import Iterable, Mapping
+from contextlib import AbstractAsyncContextManager, nullcontext
 from typing import Protocol
 
 from jsonschema import validators
@@ -13,11 +15,13 @@ from mcp.types import CallToolResult, ListToolsResult, Tool
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
+from toolspan.approval import Approver, describe
 from toolspan.limits import Limits
 
 logger = logging.getLogger(__name__)
 MAX_REJECTION = 1000
 CALL_TIMEOUT = 20
+OUTCOME_UNKNOWN = "The action may or may not have happened. Check before trying again."
 MAX_OUTLINE = 2000
 OUTLINE_DEPTH = 4
 OUTLINE_NODES = 1000  # Bounds the work on wide recursive schemas.
@@ -81,9 +85,16 @@ class Gateway:
         sessions: Mapping[str, ToolConnection],
         allowlists: Mapping[str, frozenset[str]],
         limits: Limits | None = None,
+        ask_tools: Mapping[str, frozenset[str]] | None = None,
     ) -> None:
+        ask_tools = ask_tools or {}
         self.sessions = sessions
-        self.allowlists = allowlists
+        self.allowlists = {
+            name: tools | ask_tools.get(name, frozenset()) for name, tools in allowlists.items()
+        }
+        self.needs_approval = frozenset(
+            f"{name}/{tool}" for name, tools in ask_tools.items() for tool in tools
+        )
         self.limits = limits or Limits()
         self.catalog: dict[str, Tool] = {}
         self.slots = {name: asyncio.Semaphore(4) for name in sessions}
@@ -142,21 +153,43 @@ class Gateway:
                 "description": (tool.description or "")[:1500],
                 "input_schema": tool.inputSchema,
                 **({"output_fields": fields} if fields else {}),
+                **({"needs_approval": True} if tool_id in self.needs_approval else {}),
             }
             for _, tool_id, tool in sorted(matches)[:limit]
             for fields in [outline(tool.outputSchema or {})]
         ]
 
     async def invoke_tool(
-        self, tool_id: str, arguments: dict, *, max_result_bytes: int | None = None
+        self,
+        tool_id: str,
+        arguments: dict,
+        *,
+        max_result_bytes: int | None = None,
+        approve: Approver | None = None,
+        hold: AbstractAsyncContextManager | None = None,
     ) -> dict:
-        """Call one allowlisted tool. The result limit defaults to what the model may receive."""
+        """Call one allowlisted tool. The result limit defaults to what the model may receive.
+
+        `hold` wraps the wait for a person, so that a workflow can stop its clock.
+        """
         if max_result_bytes is None:
             max_result_bytes = self.limits.result_bytes
+        await self.prepare([tool_id])
+        tool = self._check(tool_id, arguments)
+        if tool_id in self.needs_approval:
+            # What runs must be what the person saw.
+            arguments = copy.deepcopy(arguments)
+            async with hold or nullcontext():
+                await self._ask(tool_id, arguments, approve)
+            # The connection or the tool may have changed in the meantime.
+            await self.prepare([tool_id])
+            tool = self._check(tool_id, arguments)
+        return await self._call(tool_id, tool, arguments, max_result_bytes)
+
+    def _check(self, tool_id: str, arguments: dict) -> Tool:
         tool = self.catalog.get(tool_id)
         if tool is None:
             raise GatewayError("Tool is unavailable or outside the configured allowlist.")
-        connector, _ = tool_id.split("/", 1)
         schema = tool.inputSchema
         validator_cls = validators.validator_for(schema)
         try:
@@ -169,20 +202,56 @@ class Gateway:
             raise GatewayError("The tool input schema is invalid.") from None
         except Unresolvable:
             raise GatewayError("The tool input schema could not be resolved.") from None
+        return tool
 
+    async def _ask(self, tool_id: str, arguments: dict, approve: Approver | None) -> None:
+        """Return only when a person approved this exact call. Everything else refuses it."""
+        if approve is None:
+            raise GatewayError(
+                f"{tool_id} needs a person's approval, but this app cannot ask for it. "
+                "The call was not run."
+            )
+        if describe(tool_id, arguments) is None:
+            raise GatewayError(
+                "The arguments are too long for a person to review. The call was not run."
+            )
+        wait = self.limits.approval_timeout_seconds
+        try:
+            async with asyncio.timeout(wait):
+                approved = await approve(tool_id, copy.deepcopy(arguments))
+        except TimeoutError:
+            raise GatewayError(
+                f"No one answered the approval request within {wait:g} s. The call was not run."
+            ) from None
+        except GatewayError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Approval request for %s failed: %s", tool_id, type(exc).__name__)
+            raise GatewayError("The approval request failed. The call was not run.") from None
+        if approved is not True:
+            raise GatewayError(
+                "A person declined this call. It was not run. Do not request it again "
+                "unless they ask for it."
+            )
+
+    async def _call(self, tool_id: str, tool: Tool, arguments: dict, max_result_bytes: int) -> dict:
+        connector, _ = tool_id.split("/", 1)
+        action = tool_id in self.needs_approval
+        unknown = f" {OUTCOME_UNKNOWN}" if action else ""
         try:
             async with asyncio.timeout(CALL_TIMEOUT), self.slots[connector]:
                 result = await self.sessions[connector].call_tool(tool.name, arguments)
         except TimeoutError:
-            raise GatewayError("The upstream call timed out.") from None
+            raise GatewayError(f"The upstream call timed out.{unknown}") from None
         except GatewayError:
             raise
         except Exception as exc:  # noqa: BLE001
             # SDK and host exceptions can carry response data or endpoints. Log only the type.
             logger.warning("Upstream call to %s failed: %s", tool_id, type(exc).__name__)
-            raise GatewayError("The upstream call failed.") from None
+            raise GatewayError(f"The upstream call failed.{unknown}") from None
 
         payload = result.model_dump(mode="json", by_alias=True, exclude_none=True)
         if len(json.dumps(payload).encode()) > max_result_bytes:
-            raise GatewayError("The upstream result exceeds the configured size limit.")
+            done = " The action itself was sent and answered." if action else ""
+            raise GatewayError(f"The upstream result exceeds the configured size limit.{done}")
         return payload

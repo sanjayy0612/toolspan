@@ -17,6 +17,7 @@ class Limits:
     guest_heap_bytes: int = 64 * MIB
     workflow_timeout_seconds: float = 45
     queue_timeout_seconds: float = 15
+    approval_timeout_seconds: float = 120
     max_calls: int = 16
 
     def __post_init__(self) -> None:
