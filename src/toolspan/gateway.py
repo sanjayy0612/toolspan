@@ -1,0 +1,109 @@
+"""Read-only MCP discovery and invocation through an operator allowlist."""
+
+import asyncio
+import json
+import re
+from collections.abc import Mapping
+
+import httpx
+from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
+from jsonschema import validators
+from jsonschema.exceptions import SchemaError
+from mcp import ClientSession
+from mcp.shared.exceptions import McpError
+from mcp.types import Tool
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+
+
+class GatewayError(Exception):
+    """A bounded error suitable for display to the MCP host."""
+
+
+class Gateway:
+    def __init__(
+        self,
+        sessions: Mapping[str, ClientSession],
+        allowlists: Mapping[str, frozenset[str]],
+    ) -> None:
+        self.sessions = sessions
+        self.allowlists = allowlists
+        self.catalog: dict[str, Tool] = {}
+        self.slots = {name: asyncio.Semaphore(4) for name in sessions}
+
+    async def discover(self) -> None:
+        catalog = {}
+        for connector, session in self.sessions.items():
+            cursor = None
+            seen = set()
+            async with asyncio.timeout(20):
+                while True:
+                    page = await session.list_tools(cursor=cursor)
+                    for tool in page.tools:
+                        if tool.name in self.allowlists[connector]:
+                            catalog[f"{connector}/{tool.name}"] = tool
+                    cursor = page.nextCursor
+                    if cursor is None:
+                        break
+                    if cursor in seen:
+                        raise GatewayError("Upstream returned a repeated catalog cursor.")
+                    seen.add(cursor)
+        self.catalog = catalog
+
+    def search(self, query: str, limit: int = 5) -> list[dict]:
+        terms = set(re.findall(r"[^\W_]+", query.casefold()))
+        if not terms:
+            return []
+        matches = []
+        for tool_id, tool in self.catalog.items():
+            name = set(re.findall(r"[^\W_]+", tool_id.casefold()))
+            description = set(re.findall(r"[^\W_]+", (tool.description or "").casefold()))
+            score = 3 * len(terms & name) + len(terms & description)
+            if score:
+                matches.append((-score, tool_id, tool))
+        return [
+            {
+                "id": tool_id,
+                "description": (tool.description or "")[:1500],
+                "input_schema": tool.inputSchema,
+            }
+            for _, tool_id, tool in sorted(matches)[:limit]
+        ]
+
+    async def call(self, tool_id: str, arguments: dict) -> dict:
+        tool = self.catalog.get(tool_id)
+        if tool is None:
+            raise GatewayError("Tool is unavailable or outside the configured allowlist.")
+        connector, _ = tool_id.split("/", 1)
+        schema = tool.inputSchema
+        validator_cls = validators.validator_for(schema)
+        try:
+            validator_cls.check_schema(schema)
+            # Disable remote reference retrieval. Local references remain available.
+            validator = validator_cls(schema, registry=Registry())
+            if not validator.is_valid(arguments):
+                raise GatewayError("Arguments do not match the tool input schema.")
+        except SchemaError:
+            raise GatewayError("The tool input schema is invalid.") from None
+        except Unresolvable:
+            raise GatewayError("The tool input schema could not be resolved.") from None
+
+        try:
+            async with asyncio.timeout(20), self.slots[connector]:
+                result = await self.sessions[connector].call_tool(tool.name, arguments)
+        except TimeoutError:
+            raise GatewayError("The upstream call timed out.") from None
+        except (
+            McpError,
+            httpx.HTTPError,
+            OSError,
+            BrokenResourceError,
+            ClosedResourceError,
+            EndOfStream,
+        ):
+            raise GatewayError("The upstream call failed.") from None
+
+        payload = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+        if len(json.dumps(payload).encode()) > 64 * 1024:
+            raise GatewayError("The upstream result exceeds the configured size limit.")
+        return payload

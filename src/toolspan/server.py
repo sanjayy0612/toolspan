@@ -1,0 +1,82 @@
+"""Local stdio gateway with operator-configured Streamable HTTP connectors."""
+
+import argparse
+import os
+import re
+import tomllib
+from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
+from typing import Annotated
+from urllib.parse import urlsplit
+
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import Field
+
+from toolspan.gateway import Gateway, GatewayError
+
+
+def build_server(config_path: Path) -> FastMCP:
+    @asynccontextmanager
+    async def lifespan(_server):
+        with config_path.open("rb") as config_file:
+            connectors = tomllib.load(config_file)["connectors"]
+        async with AsyncExitStack() as stack:
+            sessions, allowlists = {}, {}
+            for name, config in connectors.items():
+                if not re.fullmatch(r"[a-z][a-z0-9_-]*", name):
+                    raise ValueError("Invalid connector name.")
+                url = urlsplit(config["url"])
+                if url.scheme != "https" or not url.hostname or url.username is not None:
+                    raise ValueError("Connector URLs must use HTTPS and omit user credentials.")
+                names = config["read_tools"]
+                if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                    raise ValueError("read_tools must be a list of audited upstream tool names.")
+                headers = dict(config.get("headers", {}))
+                if token_env := config.get("token_env"):
+                    headers["Authorization"] = f"Bearer {os.environ[token_env]}"
+                http = await stack.enter_async_context(
+                    httpx.AsyncClient(headers=headers, timeout=20)
+                )
+                read, write, _ = await stack.enter_async_context(
+                    streamable_http_client(config["url"], http_client=http)
+                )
+                sessions[name] = await stack.enter_async_context(ClientSession(read, write))
+                await sessions[name].initialize()
+                allowlists[name] = frozenset(names)
+            gateway = Gateway(sessions, allowlists)
+            await gateway.discover()
+            yield gateway
+
+    server = FastMCP("Toolspan", lifespan=lifespan)
+
+    @server.tool()
+    def search(
+        query: Annotated[str, Field(min_length=1, max_length=256)],
+        ctx: Context,
+        limit: Annotated[int, Field(ge=1, le=10)] = 5,
+    ) -> list[dict]:
+        """Search the configured tool catalog and return matching tool IDs and input schemas."""
+        return ctx.request_context.lifespan_context.search(query, limit)
+
+    @server.tool()
+    async def call(tool_id: str, arguments: dict, ctx: Context) -> dict:
+        """Call an authorized upstream tool by the exact ID returned by search."""
+        try:
+            result = await ctx.request_context.lifespan_context.call(tool_id, arguments)
+        except GatewayError as exc:
+            raise ToolError(str(exc)) from None
+        if result.get("isError"):
+            raise ToolError("The upstream tool rejected the request.")
+        return result
+
+    return server
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path("toolspan.toml"))
+    build_server(parser.parse_args().config).run(transport="stdio")
