@@ -2,16 +2,24 @@
 
 import asyncio
 import json
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from shutil import which
 
-from toolspan.gateway import Gateway, GatewayError
+from toolspan.gateway import Gateway, GatewayError, rejection_message
+from toolspan.limits import KIB, format_bytes
 
 WORKER = Path(__file__).with_name("worker")
-MAX_CALLS = 16
-MAX_OUTPUT = 64 * 1024
-WIRE_LIMIT = 256 * 1024
+# Bounds each line from the guest to the host. Replies to the guest have their own limits.
+MIN_LINE_LIMIT = 256 * KIB
+# Batches refused for exceeding the call budget before the run is stopped.
+MAX_REFUSED_BATCHES = 16
+BATCH_OVERFLOW = (
+    "The result does not fit in the workflow batch size limit. Request it in a smaller batch."
+)
+NODE_REQUIRED = "Node.js 22.13 or later is required to run workflows."
+NODE_INVALID_OPTION = 9
 
 
 @dataclass
@@ -32,7 +40,7 @@ class WorkflowRunner:
     def __init__(
         self,
         gateway: Gateway,
-        timeout: float = 20,
+        timeout: float | None = None,
         *,
         reuse_workers: bool = True,
         max_runs_per_worker: int = 32,
@@ -40,7 +48,11 @@ class WorkflowRunner:
         if max_runs_per_worker < 1:
             raise ValueError("Worker rotation limit must be positive.")
         self.gateway = gateway
-        self.timeout = timeout
+        self.limits = gateway.limits
+        if timeout is not None:
+            self.limits = replace(self.limits, workflow_timeout_seconds=timeout)
+        # A result is JSON inside a JSON line, so escaping can double its size.
+        self.line_limit = max(MIN_LINE_LIMIT, 2 * self.limits.result_bytes + KIB)
         self.reuse_workers = reuse_workers
         self.max_runs_per_worker = max_runs_per_worker
         self.slots = asyncio.Semaphore(2)
@@ -59,17 +71,22 @@ class WorkflowRunner:
     async def _start(self) -> Worker:
         node = which("node")
         if node is None:
-            raise GatewayError("Node.js 22 or later is required to run workflows.")
+            raise GatewayError(NODE_REQUIRED)
+        if not (WORKER / "node_modules" / "quickjs-emscripten").is_dir():
+            raise GatewayError(
+                "Workflow dependencies are missing. Run npm ci --prefix src/toolspan/worker."
+            )
         process = await asyncio.create_subprocess_exec(
             node,
             "--permission",
             f"--allow-fs-read={WORKER}",
             str(WORKER / "run.mjs"),
+            str(self.limits.guest_heap_bytes),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             env={},
-            limit=WIRE_LIMIT,
+            limit=self.line_limit,
         )
         return Worker(process)
 
@@ -81,16 +98,32 @@ class WorkflowRunner:
             await worker.close()
         return await self._start()
 
+    @asynccontextmanager
+    async def _slot(self):
+        wait = self.limits.queue_timeout_seconds
+        try:
+            async with asyncio.timeout(wait):
+                await self.slots.acquire()
+        except TimeoutError:
+            raise GatewayError(
+                f"Workflow waited {wait:g} s for a free worker and did not start. Try again later."
+            ) from None
+        try:
+            yield
+        finally:
+            self.slots.release()
+
     async def run(self, code: str, tool_ids: list[str]) -> object:
         if not 1 <= len(code.encode()) <= 16 * 1024:
             raise GatewayError("Workflow code must be between 1 byte and 16 KiB.")
         allowed = frozenset(tool_ids)
+        await self.gateway.prepare(allowed)
         if not allowed or not allowed <= self.gateway.catalog.keys():
             raise GatewayError("Select available tool IDs before running a workflow.")
         if len({tool_id.split("/", 1)[0] for tool_id in allowed}) != 1:
             raise GatewayError("A workflow may use one connector.")
         try:
-            async with asyncio.timeout(self.timeout), self.slots:
+            async with self._slot(), asyncio.timeout(self.limits.workflow_timeout_seconds):
                 worker = await self._lease()
                 reusable = False
                 try:
@@ -110,58 +143,108 @@ class WorkflowRunner:
                         await worker.close()
         except TimeoutError:
             raise GatewayError("Workflow exceeded its deadline.") from None
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             raise GatewayError("The workflow worker failed.") from None
 
     async def _exchange(self, process, code: str, allowed: frozenset[str]) -> object:
-        async def send(message: dict) -> None:
-            process.stdin.write(json.dumps(message, allow_nan=False).encode() + b"\n")
+        async def send(line: str) -> None:
+            process.stdin.write(line.encode() + b"\n")
             await process.stdin.drain()
 
-        await send({"code": code, "timeout_ms": int(self.timeout * 1000)})
-        remaining = MAX_CALLS
-        for _ in range(MAX_CALLS + 1):
-            raw = await process.stdout.readline()
+        limits = self.limits
+        request = {
+            "code": code,
+            "timeout_ms": int(limits.workflow_timeout_seconds * 1000),
+            "result_bytes": limits.result_bytes,
+            "result_limit": format_bytes(limits.result_bytes),
+        }
+        try:
+            await send(json.dumps(request))
+        except ConnectionError:
+            pass  # The worker already exited. The empty read below reports why.
+        remaining = limits.max_calls
+        refused = 0
+        # Every pass spends a call, spends a refusal, or ends the run.
+        while True:
+            try:
+                raw = await process.stdout.readline()
+            except ValueError:
+                raise GatewayError(
+                    f"Workflow tool call request exceeds {format_bytes(self.line_limit)}."
+                ) from None
             if not raw:
-                break
+                if await process.wait() == NODE_INVALID_OPTION:
+                    raise GatewayError(NODE_REQUIRED)
+                raise GatewayError("The workflow worker exited unexpectedly.")
             message = json.loads(raw)
             if message["kind"] == "result":
                 payload = message["payload"]
-                if len(payload.encode()) > MAX_OUTPUT:
+                if len(payload.encode()) > limits.result_bytes:
                     break
                 return json.loads(payload)
+            if message["kind"] == "error":
+                raise GatewayError(f"Workflow failed. {message['message']}")
             if message["kind"] != "calls":
                 break
 
-            try:
-                calls = json.loads(message["payload"])
-                if not isinstance(calls, list) or not 1 <= len(calls) <= remaining:
-                    raise GatewayError("Workflow call budget exceeded or invalid batch.")
-                remaining -= len(calls)
-                for call in calls:
-                    if (
-                        not isinstance(call, dict)
-                        or not isinstance(call.get("tool_id"), str)
-                        or call["tool_id"] not in allowed
-                        or not isinstance(call.get("arguments"), dict)
-                    ):
-                        raise GatewayError("Workflow call is outside its scope or malformed.")
-                results = await asyncio.gather(*(self._invoke(call) for call in calls))
-                if len(json.dumps(results).encode()) > WIRE_LIMIT:
-                    raise GatewayError("Workflow batch result exceeds the size limit.")
-                reply = {"ok": True, "results": results}
-            except (GatewayError, ValueError) as exc:
-                if isinstance(exc, GatewayError):
-                    raise
-                raise GatewayError("Malformed workflow call.") from None
-            await send(reply)
+            calls = self._check_batch(message["payload"], allowed)
+            if len(calls) > remaining:
+                refused += 1
+                if refused > MAX_REFUSED_BATCHES:
+                    raise GatewayError(
+                        "Workflow kept calling tools after exceeding its call budget."
+                    )
+                error = (
+                    f"This batch exceeds the call budget of {limits.max_calls} per workflow: "
+                    f"{len(calls)} requested, {remaining} remaining."
+                )
+                await send(json.dumps({"ok": False, "error": error}))
+                continue
+            remaining -= len(calls)
+            replies = await asyncio.gather(*(self._invoke(call) for call in calls))
+            await send(f'{{"ok": true, "results": [{", ".join(self._fit(replies))}]}}')
         raise GatewayError("Workflow failed. Return a JSON value within the execution limits.")
+
+    def _check_batch(self, payload: str, allowed: frozenset[str]) -> list[dict]:
+        """Validate a whole batch before any of its calls can be dispatched."""
+        try:
+            calls = json.loads(payload)
+        except (ValueError, RecursionError):
+            raise GatewayError("Malformed workflow call.") from None
+        if not isinstance(calls, list) or not calls:
+            raise GatewayError("A workflow batch must be a list with at least one call.")
+        for call in calls:
+            if (
+                not isinstance(call, dict)
+                or not isinstance(call.get("tool_id"), str)
+                or call["tool_id"] not in allowed
+                or not isinstance(call.get("arguments"), dict)
+            ):
+                raise GatewayError("Workflow call is outside its scope or malformed.")
+        return calls
+
+    def _fit(self, replies: list[dict]) -> list[str]:
+        """Encode replies in request order, replacing each result that does not fit the batch."""
+        # ASCII escapes keep U+2028 and U+2029, which Node's readline treats as line breaks,
+        # out of the frame.
+        encoded, used = [], 0
+        for reply in replies:
+            line = json.dumps(reply, allow_nan=False)
+            if reply["ok"] and used + len(line) > self.limits.guest_batch_bytes:
+                line = json.dumps({"ok": False, "error": BATCH_OVERFLOW})
+            used += len(line)
+            encoded.append(line)
+        return encoded
 
     async def _invoke(self, call: dict) -> dict:
         try:
-            result = await self.gateway.invoke_tool(call["tool_id"], call["arguments"])
+            result = await self.gateway.invoke_tool(
+                call["tool_id"],
+                call["arguments"],
+                max_result_bytes=self.limits.guest_result_bytes,
+            )
         except GatewayError as exc:
             return {"ok": False, "error": str(exc)}
         if result.get("isError"):
-            return {"ok": False, "error": "The upstream tool rejected the request."}
+            return {"ok": False, "error": rejection_message(result)}
         return {"ok": True, "result": result}

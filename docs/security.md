@@ -9,11 +9,11 @@ and upstream credentials.
 | Boundary | Current control | Requirement for shared deployment |
 | --- | --- | --- |
 | Host to gateway | Local stdio with operator-provided configuration. | Authenticate each caller, authorize against their tenant, and cap ingress and queue size. |
-| Gateway to connector | Explicit read-tool allowlists, schema validation without remote reference retrieval, HTTPS connector URLs, and bounded call deadlines and results. | Apply destination and redirect policy, validate resolved addresses, cap upstream response bytes during transport, and scope identity, caches, and quotas by tenant. |
+| Gateway to connector | Explicit read-tool allowlists, schema validation without remote reference retrieval, HTTPS connector URLs, and bounded call deadlines and results (see [Limits](#limits)). | Apply destination and redirect policy, validate resolved addresses, cap upstream response bytes during transport, and scope identity, caches, and quotas by tenant. |
 | Workflow to broker | One connector and an explicit run-scoped set of tools. Only the broker uses the connector session. | Keep policy checks on the broker side. Bind each request to its run and principal. Approve writes on normalized arguments before dispatch and reconcile ambiguous outcomes before retry. |
 | Guest to worker | QuickJS/WASM guest with bounded memory, stack, wall time, calls, and output. The guest receives a mediated call bridge. | Keep a separate OS isolation boundary around the worker. Deny network egress and unnecessary inherited descriptors, drop privileges, mount runtime dependencies read-only, and enforce host CPU, memory, and process limits. |
 | Run to run | Workers are leased exclusively. Each run uses a fresh QuickJS runtime and context. Successful workers are reused for up to 32 runs. Failed, timed-out, or cancelled runs retire their worker. | Partition pools by trust domain. Enforce worker and queue quotas, and monitor retained process memory and cleanup failures. |
-| Output to host | Tool and workflow data have output limits. | Label content and provenance for downstream hosts. Log IDs, decisions and timings while omitting arguments, response bodies, workflow source, and secrets by default. |
+| Output to host | Tool and workflow data have output limits. Workflow errors are capped at about 500 characters and upstream error text at 1,000. Upstream error text is untrusted and labelled as an upstream rejection. Unexpected connector exceptions return a generic message, and only the exception type is logged. | Label content and provenance for downstream hosts. Log IDs, decisions and timings while omitting arguments, response bodies, workflow source, and secrets by default. |
 
 Node's permission flags reduce unintended access by trusted runtime code. The
 flags supplement QuickJS isolation. Use OS-enforced confinement before accepting
@@ -24,6 +24,60 @@ approval rules decide when an action requires a human decision. Toolspan should
 make the same distinction at the broker, where the actual connector, tool, and
 arguments are known. An approved action should still run inside the normal
 isolation and resource budgets. [Codex sandbox and approval policies](https://learn.chatgpt.com/docs/sandboxing)
+
+## Limits
+
+Set limits in the optional `[limits]` table of `toolspan.toml`, or pass
+`limits=Limits(...)` to `toolspan.embedded.open_executor`. Unknown keys and
+nonpositive values are rejected at startup.
+
+| Key | Default | When it is exceeded |
+| --- | --- | --- |
+| `result_bytes` | 64 KiB | A direct `invoke_tool` call or the final workflow output fails. |
+| `guest_result_bytes` | 2 MiB | That call returns `{ok: false, error}` to the workflow. |
+| `guest_batch_bytes` | 4 MiB | Results are fitted in request order. Each one that does not fit becomes `{ok: false, error}`. The others are delivered. |
+| `guest_heap_bytes` | 64 MiB | The guest gets an out-of-memory error, or the run fails if a tool reply cannot be stored. |
+| `workflow_timeout_seconds` | 45 | The run fails and its worker is retired. |
+| `queue_timeout_seconds` | 15 | The run fails without starting. Queue time does not count toward the workflow deadline. |
+| `max_calls` | 16 | `invokeTools` throws an error the workflow can catch. Nothing in that batch is dispatched. The run ends after 16 such refusals. |
+
+Upstream results are measured as ASCII-escaped JSON, so most non-ASCII
+characters count as 6 bytes. A call outside the run's scope or a malformed
+batch always ends the run before anything is dispatched. A single tool call
+request from the guest is limited to 256 KiB, or about twice `result_bytes` if
+that is larger, and each upstream call to 20 seconds.
+
+- **Upstream responses are buffered first.** The MCP SDK reads a whole response
+  into gateway memory before Toolspan can measure it. These limits protect the
+  model and the guest. They do not bound gateway memory.
+- **The host may time out sooner.** Some MCP hosts apply their own tool timeout,
+  which can be below 45 seconds. A queued run can take up to the queue and
+  workflow timeouts combined. Raise the host timeout or lower these limits.
+- **The heap limit is a WASM memory maximum.** QuickJS's own limit does not add
+  up small allocations in this build. The worker process also needs memory for
+  Node and message handling. With the defaults, each of two concurrent workers
+  peaked at about 160 MB resident on 4 MiB of typical JSON and about 200 MB in
+  the worst case measured (macOS, arm64). A reused worker keeps much of that
+  memory until it is retired.
+
+## Connector recovery
+
+The standalone gateway supervises each connector separately and reconnects with
+backoff. A connector that is down or missing its token disables only its own
+tools. `find_tools` adds a `{connector, error}` entry for it, and calls return
+an error that names the connector. Neither exposes the URL, the token, or the
+underlying exception, and stderr records only exception types.
+
+Each reconnect and each `notifications/tools/list_changed` reloads the catalog
+through the operator allowlist. A failed reload keeps the last good catalog. An
+upstream can therefore change the description and schema of an allowlisted tool
+while Toolspan is running, but it cannot add a tool that is not on the list.
+
+A call is repeated at most once, and only when its session was lost, within the
+same 20-second deadline. The upstream may have run the first attempt. This is
+acceptable only because operators allowlist read-only tools. Timeouts, tool
+errors, protocol errors, and HTTP errors are never retried. Embedded hosts own
+their connections, so none of this applies to them.
 
 ## Verification
 

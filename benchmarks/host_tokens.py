@@ -7,34 +7,12 @@ from pathlib import Path
 
 import tiktoken
 
-from benchmarks.github_prs import CHECK, LIST, Fixture, direct, unpack, workflow_code
-from toolspan.embedded import HostConnection, open_executor
+from benchmarks.github_prs import CHECK, LIST, direct, unpack, workflow_code
+from benchmarks.pinned_prs import OWNER, REPO, PinnedUpstream
+from benchmarks.surface import ALLOWED, definitions, open_toolspan, texts
+from toolspan.embedded import HostConnection
+from toolspan.gateway import Gateway
 from toolspan.server import connect_gateway
-
-FIND = {
-    "name": "find_tools",
-    "description": "Find authorized tools and return input schemas.",
-    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
-}
-INVOKE = {
-    "name": "invoke_tool",
-    "description": "Call a discovered tool with its arguments.",
-    "parameters": {
-        "type": "object",
-        "properties": {"tool_id": {"type": "string"}, "arguments": {"type": "object"}},
-    },
-}
-RUN = {
-    "name": "run_workflow",
-    "description": "Run a JavaScript function body using invokeTool or batched invokeTools.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "code": {"type": "string"},
-            "tool_ids": {"type": "array", "items": {"type": "string"}},
-        },
-    },
-}
 
 
 class Transcript:
@@ -77,15 +55,22 @@ async def compare(session, args, encoder) -> dict:
 
     async def dispatch(name, arguments):
         result = await session.call_tool(name, arguments)
-        observed.append((name, arguments, result.model_dump(mode="json", exclude_none=True)))
+        observed.append((name, arguments, texts(result)))
         return result
 
-    allowlist = frozenset({LIST.split("/")[1], CHECK.split("/")[1]})
     results = {}
-    async with open_executor(
-        {"github": HostConnection(list_page, dispatch)}, {"github": allowlist}
-    ) as executor:
-        gateway = executor.gateway
+    connection = HostConnection(list_page, dispatch)
+    gateway = Gateway({"github": connection}, {"github": ALLOWED})
+    await gateway.discover()
+    async with open_toolspan(connection) as toolspan:
+
+        async def serve(name, arguments):
+            result = await toolspan.call_tool(name, arguments)
+            if result.isError:
+                raise RuntimeError(f"{name} failed: {texts(result)}")
+            return texts(result)
+
+        shipped = definitions((await toolspan.list_tools()).tools)
         query = {"owner": args.owner, "repo": args.repo, "state": "open", "perPage": args.prs}
         for task in ("single_lookup", "pr_scan"):
             observed.clear()
@@ -121,47 +106,42 @@ async def compare(session, args, encoder) -> dict:
                 batches = [observed[:1], observed[1:]]
             direct_calls = len(observed)
             observed.clear()
-            actual = await executor.run(code, tool_ids)
-            if actual != answer or len(observed) != direct_calls:
+            run_args = {"code": code, "tool_ids": tool_ids}
+            reply = await serve("run_workflow", run_args)
+            if json.loads(reply[0])["result"] != answer or len(observed) != direct_calls:
                 raise RuntimeError(f"{task} did not produce equivalent results or call counts.")
 
             search_query = "pull request"
-            discovered = gateway.find_tools(search_query)
+            discovered = await serve("find_tools", {"query": search_query})
             for mode in ("native_direct", "discovered_direct", "workflow"):
                 if mode == "native_direct":
-                    tools = [
-                        {
-                            "name": name,
-                            "description": entry.description or "",
-                            "parameters": entry.inputSchema,
-                        }
-                        for name, entry in sorted(gateway.catalog.items())
-                    ]
+                    tools = definitions(tool for _, tool in sorted(gateway.catalog.items()))
                 else:
-                    tools = [FIND, RUN if mode == "workflow" else INVOKE]
+                    # The server always registers all three tools.
+                    tools = shipped
                 replay = Transcript(encoder, question, tools)
                 if mode != "native_direct":
                     replay.turn([request("find_tools", {"query": search_query})], [discovered])
                 if mode == "workflow":
                     replay.turn(
-                        [request("run_workflow", {"code": code, "tool_ids": tool_ids})],
-                        [{"result": actual}],
+                        [request("run_workflow", run_args)],
+                        [reply],
                     )
                 else:
                     for batch in batches:
-                        calls = [
-                            request(f"github/{name}", payload)
-                            if mode == "native_direct"
-                            else request(
-                                "invoke_tool",
-                                {
-                                    "tool_id": f"github/{name}",
-                                    "arguments": payload,
-                                },
-                            )
-                            for name, payload, _ in batch
-                        ]
-                        replay.turn(calls, [result for _, _, result in batch])
+                        if mode == "native_direct":
+                            calls = [request(name, payload) for name, payload, _ in batch]
+                            replies = [reply_texts for _, _, reply_texts in batch]
+                        else:
+                            calls = [
+                                request(
+                                    "invoke_tool",
+                                    {"tool_id": f"github/{name}", "arguments": payload},
+                                )
+                                for name, payload, _ in batch
+                            ]
+                            replies = [await serve("invoke_tool", c["arguments"]) for c in calls]
+                        replay.turn(calls, replies)
                 replay.turn(answer)
                 results.setdefault(task, {"upstream_calls_each": direct_calls})
                 results[task][mode] = replay.metrics()
@@ -174,7 +154,7 @@ async def run(args) -> None:
         async with connect_gateway(args.config) as host:
             results = await compare(host.sessions["github"], args, encoder)
     else:
-        results = await compare(Fixture(), args, encoder)
+        results = await compare(PinnedUpstream(), args, encoder)
     print(
         json.dumps(
             {
@@ -190,7 +170,10 @@ async def run(args) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="Host-owned GitHub MCP configuration")
-    parser.add_argument("--owner", default="github")
-    parser.add_argument("--repo", default="github-mcp-server")
+    parser.add_argument("--owner", default="github", help="Only applies with --config")
+    parser.add_argument("--repo", default="github-mcp-server", help="Only applies with --config")
     parser.add_argument("--prs", type=int, choices=range(1, 9), default=4)
-    asyncio.run(run(parser.parse_args()))
+    args = parser.parse_args()
+    if not args.config:
+        args.owner, args.repo = OWNER, REPO
+    asyncio.run(run(args))

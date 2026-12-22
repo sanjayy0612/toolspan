@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from mcp.types import CallToolResult, ListToolsResult
 
 from toolspan.gateway import Gateway, ToolConnection
+from toolspan.limits import Limits
 from toolspan.workflow import WorkflowRunner
 
 
@@ -28,13 +29,15 @@ class HostConnection:
 async def open_executor(
     connections: Mapping[str, ToolConnection],
     read_tools: Mapping[str, frozenset[str]],
+    *,
+    limits: Limits | None = None,
 ) -> AsyncIterator[WorkflowRunner]:
     """Borrow authorized connections and own only the worker lifetime."""
     if connections.keys() != read_tools.keys():
         raise ValueError("Every host connection needs an explicit read-tool allowlist.")
     if any(not name or "/" in name for name in connections):
         raise ValueError("Connector names must be nonempty and cannot contain a slash.")
-    gateway = Gateway(dict(connections), dict(read_tools))
+    gateway = Gateway(dict(connections), dict(read_tools), limits)
     await gateway.discover()
     async with WorkflowRunner(gateway) as runner:
         yield runner
