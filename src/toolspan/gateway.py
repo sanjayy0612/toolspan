@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Protocol
 
 from jsonschema import validators
@@ -17,6 +17,7 @@ from toolspan.limits import Limits
 
 logger = logging.getLogger(__name__)
 MAX_REJECTION = 1000
+CALL_TIMEOUT = 20
 
 
 class ToolConnection(Protocol):
@@ -55,21 +56,39 @@ class Gateway:
     async def discover(self) -> None:
         catalog = {}
         for connector, session in self.sessions.items():
-            cursor = None
-            seen = set()
             async with asyncio.timeout(20):
-                while True:
-                    page = await session.list_tools(cursor=cursor)
-                    for tool in page.tools:
-                        if tool.name in self.allowlists[connector]:
-                            catalog[f"{connector}/{tool.name}"] = tool
-                    cursor = page.nextCursor
-                    if cursor is None:
-                        break
-                    if cursor in seen:
-                        raise GatewayError("Upstream returned a repeated catalog cursor.")
-                    seen.add(cursor)
+                catalog |= await self._load(connector, session)
         self.catalog = catalog
+
+    async def refresh(self, connector: str, session: ToolConnection) -> None:
+        """Replace one connector's tools, or leave the catalog untouched on failure."""
+        fresh = await self._load(connector, session)
+        prefix = f"{connector}/"
+        others = {key: tool for key, tool in self.catalog.items() if not key.startswith(prefix)}
+        self.catalog = others | fresh
+
+    async def _load(self, connector: str, session: ToolConnection) -> dict[str, Tool]:
+        catalog = {}
+        cursor = None
+        seen = set()
+        while True:
+            page = await session.list_tools(cursor=cursor)
+            for tool in page.tools:
+                if tool.name in self.allowlists[connector]:
+                    catalog[f"{connector}/{tool.name}"] = tool
+            cursor = page.nextCursor
+            if cursor is None:
+                return catalog
+            if cursor in seen:
+                raise GatewayError("Upstream returned a repeated catalog cursor.")
+            seen.add(cursor)
+
+    async def prepare(self, tool_ids: Iterable[str]) -> None:
+        """Raise if a connector is unusable. Hosts own their connections, so assume they work."""
+
+    async def search_tools(self, query: str, limit: int = 5) -> list[dict]:
+        """Search for the model. Gateways with supervised connectors also report problems."""
+        return self.find_tools(query, limit)
 
     def find_tools(self, query: str, limit: int = 5) -> list[dict]:
         terms = set(re.findall(r"[^\W_]+", query.casefold()))
@@ -116,7 +135,7 @@ class Gateway:
             raise GatewayError("The tool input schema could not be resolved.") from None
 
         try:
-            async with asyncio.timeout(20), self.slots[connector]:
+            async with asyncio.timeout(CALL_TIMEOUT), self.slots[connector]:
                 result = await self.sessions[connector].call_tool(tool.name, arguments)
         except TimeoutError:
             raise GatewayError("The upstream call timed out.") from None

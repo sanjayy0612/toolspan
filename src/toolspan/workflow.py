@@ -117,6 +117,7 @@ class WorkflowRunner:
         if not 1 <= len(code.encode()) <= 16 * 1024:
             raise GatewayError("Workflow code must be between 1 byte and 16 KiB.")
         allowed = frozenset(tool_ids)
+        await self.gateway.prepare(allowed)
         if not allowed or not allowed <= self.gateway.catalog.keys():
             raise GatewayError("Select available tool IDs before running a workflow.")
         if len({tool_id.split("/", 1)[0] for tool_id in allowed}) != 1:
