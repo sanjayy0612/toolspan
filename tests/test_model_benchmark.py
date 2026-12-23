@@ -263,6 +263,7 @@ def test_summary_keeps_failures_and_labels_successful_medians():
         "cached_input_tokens": 40,
         "output_tokens": 10,
         "total_tokens": 300,
+        "reasoning_output_tokens": None,
         "latency_s": 6,
     }
     assert arm["median_successful_runs"]["runs"] == 2
@@ -396,3 +397,31 @@ def test_fixture_honours_filters_and_rejects_bad_requests():
         (CHECK_NAME, {**checks(2318), "method": "get_diff"}),
     ):
         assert read(name, arguments).isError
+
+
+def test_warehouse_workflow_reports_correct_model_usage():
+    async def agent(tools, call):
+        assert "run_workflow" in tools
+        code = """
+        const locations = invokeTool("inventory/list_locations", {}).data.locations;
+        const replies = invokeTools(locations.map(location => ({
+          tool_id: "inventory/read_stock", arguments: {location}
+        })));
+        return {shortfalls: replies.flatMap((reply, index) =>
+          reply.data.items.filter(item => item.available < item.reorder_at)
+            .map(({sku, available}) => ({location: locations[index], sku, available})))};
+        """
+        reply = await call(
+            "run_workflow",
+            {
+                "code": code,
+                "tool_ids": ["inventory/list_locations", "inventory/read_stock"],
+            },
+        )
+        assert reply["success"]
+        return json.dumps(json.loads(reply["contentItems"][0]["text"])["result"])
+
+    _, rows, summary = trial(agent, warehouse=True, arm="toolspan")
+    assert rows[0]["upstream_calls"] == {"list_locations": 1, "read_stock": 12}
+    assert summary["toolspan"]["successes"] == 1
+    assert summary["toolspan"]["median_all_runs"]["total_tokens"] == 110

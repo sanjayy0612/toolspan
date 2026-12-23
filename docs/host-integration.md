@@ -264,3 +264,33 @@ The control used 88.4% fewer reported total tokens for this task, with the
 hinted single-tool surface described above. Excluding
 cached input from both totals gives 4,014 and 1,423, or 64.5% fewer tokens.
 That calculation is a usage comparison and does not apply provider pricing.
+
+### Warehouse model benchmark
+
+Run the two arms with the same signed-in Codex CLI, model and number of trials:
+
+```sh
+uv run --locked python -m benchmarks.codex_model --warehouse --arm toolspan --pairs 4 --model gpt-6.2-sol
+uv run --locked python -m benchmarks.codex_model --warehouse --arm codex_runner --pairs 4 --model gpt-6.2-sol
+```
+
+The fixture has 12 warehouses and 44 stock records per warehouse. Each trial
+starts a fresh thread. The JSON rows record answer correctness, upstream calls,
+rejected calls, and the App Server's cumulative token usage. Total tokens
+include input and output from every model request in the turn, including tool
+definitions and recovery attempts. Cached input and reported reasoning output
+are shown separately and are already included in the total.
+
+The `codex_runner` arm requests Codex Code Mode and registers deferred fixture
+tools. Code Mode depends on the installed CLI and the resolved model. Verify
+that the model used the built-in runner before interpreting the row as a
+runner comparison. The completed item counts and dispatched fixture calls are
+included for diagnosis. If runner execution cannot be confirmed, treat that
+row as an unverified Code Mode trial.
+
+In one completed low-effort warehouse trial on `gpt-6.2-sol`, Toolspan used
+8,120 total tokens (7,801 input, 2,651 cached input, 319 output). The Code Mode
+trial used 101,257 total tokens (100,893 input, 83,060 cached input, 364 output),
+but showed only dynamic tool calls and did not demonstrate JavaScript runner
+execution. Both answers were correct, and both reported zero reasoning output
+tokens. The Code Mode number is therefore inconclusive as a runner comparison.

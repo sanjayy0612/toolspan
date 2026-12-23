@@ -13,12 +13,12 @@ ALLOWED = frozenset({LIST.split("/")[1], CHECK.split("/")[1]})
 
 
 @asynccontextmanager
-async def open_toolspan(connection):
+async def open_toolspan(connection, *, connector="github", allowed=ALLOWED):
     """Serve one borrowed connection through the real MCP server over in-memory streams."""
 
     @asynccontextmanager
     async def connect(_config_path):
-        gateway = Gateway({"github": connection}, {"github": ALLOWED})
+        gateway = Gateway({connector: connection}, {connector: allowed})
         await gateway.discover()
         yield gateway
 

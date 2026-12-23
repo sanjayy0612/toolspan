@@ -24,7 +24,12 @@ def serve_fixture() -> None:
 
 
 async def probe(
-    log_dir: str, *, github: bool = False, experiment=None, timeout: float = 45
+    log_dir: str,
+    *,
+    github: bool = False,
+    experiment=None,
+    timeout: float = 45,
+    code_mode: bool = False,
 ) -> None:
     launch = json.dumps(sys.executable)
     registration = (
@@ -61,6 +66,7 @@ async def probe(
     process = await asyncio.create_subprocess_exec(
         "codex",
         "app-server",
+        *(("--enable", "code_mode", "--enable", "code_mode_only") if code_mode else ()),
         "--log-dir",
         log_dir,
         "-c",

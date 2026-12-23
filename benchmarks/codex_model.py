@@ -8,6 +8,7 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
+from benchmarks import inventory
 from benchmarks.codex_access import probe
 from benchmarks.github_prs import FAILURES, direct
 from benchmarks.pinned_prs import QUERY, PinnedUpstream
@@ -88,13 +89,27 @@ def medians(rows: list[dict]) -> dict:
             name: median(usage[key] for usage in used) if used else None
             for name, key in TOKENS.items()
         },
+        "reasoning_output_tokens": (
+            median(values)
+            if (
+                values := [
+                    usage["reasoningOutputTokens"]
+                    for usage in used
+                    if "reasoningOutputTokens" in usage
+                ]
+            )
+            else None
+        ),
         "latency_s": median(row["latency_s"] for row in rows) if rows else None,
     }
 
 
 def summarize(rows: list[dict]) -> dict:
     summary = {}
-    for arm in ARMS:
+    for arm in (
+        *ARMS,
+        *(("codex_runner",) if any(row["mode"] == "codex_runner" for row in rows) else ()),
+    ):
         runs = [row for row in rows if row["mode"] == arm]
         passed = [row for row in runs if row["success"]]
         summary[arm] = {
@@ -111,9 +126,10 @@ def summarize(rows: list[dict]) -> dict:
 class RecordedUpstream:
     """Apply one policy to both arms and count the calls that reach the connection."""
 
-    def __init__(self, connection, query: dict) -> None:
+    def __init__(self, connection, query: dict, allowed=ALLOWED) -> None:
         self.connection = connection
-        self.repository = {key: query[key] for key in ("owner", "repo")}
+        self.allowed = allowed
+        self.repository = {key: query[key] for key in ("owner", "repo") if key in query}
         self.calls = Counter()
         self.rejections = 0
 
@@ -126,7 +142,7 @@ class RecordedUpstream:
 
     async def call_tool(self, name: str, arguments: dict):
         try:
-            if name not in ALLOWED:
+            if name not in self.allowed:
                 raise GatewayError("Unknown tool.")
             if {key: arguments.get(key) for key in self.repository} != self.repository:
                 raise GatewayError("Only the repository named in the task is available.")
@@ -141,7 +157,21 @@ class RecordedUpstream:
         return result
 
 
-async def run_trial(rpc, send, receive, *, surface, tools, prompt, expected, model, timeout):
+async def run_trial(
+    rpc,
+    send,
+    receive,
+    *,
+    surface,
+    tools,
+    prompt,
+    expected,
+    model,
+    timeout,
+    code_mode=False,
+    answer_schema=ANSWER_SCHEMA,
+    scorer=score,
+):
     """Run one model turn. Every outcome becomes a row, including crashes and timeouts."""
     row = {
         "model": model,
@@ -150,6 +180,7 @@ async def run_trial(rpc, send, receive, *, surface, tools, prompt, expected, mod
         "error": None,
         "usage": None,
         "agent_tool_calls": 0,
+        "completed_item_types": {},
         "rejected_calls": [],
         "answer": None,
     }
@@ -183,12 +214,23 @@ async def run_trial(rpc, send, receive, *, surface, tools, prompt, expected, mod
             thread = await rpc(
                 "thread/start",
                 {
-                    "isolatedDynamicTools": True,
+                    "isolatedDynamicTools": not code_mode,
                     "ephemeral": True,
                     "environments": [],
-                    "baseInstructions": "You are a read-only GitHub PR reporting assistant.",
+                    "baseInstructions": "You are a read-only reporting assistant.",
                     "developerInstructions": "Use only supplied tools. Follow the output schema.",
-                    "dynamicTools": tools,
+                    "dynamicTools": (
+                        [
+                            {
+                                "type": "namespace",
+                                "name": "fixture",
+                                "description": "Read-only benchmark data.",
+                                "tools": [{**tool, "deferLoading": True} for tool in tools],
+                            }
+                        ]
+                        if code_mode
+                        else tools
+                    ),
                     **({"model": model} if model else {}),
                 },
             )
@@ -199,7 +241,7 @@ async def run_trial(rpc, send, receive, *, surface, tools, prompt, expected, mod
                 {
                     "threadId": thread_id,
                     "input": [{"type": "text", "text": prompt}],
-                    "outputSchema": ANSWER_SCHEMA,
+                    "outputSchema": answer_schema,
                     "effort": EFFORT,
                 },
             )
@@ -208,6 +250,10 @@ async def run_trial(rpc, send, receive, *, surface, tools, prompt, expected, mod
                 event = await receive()
                 method, params = event.get("method"), event.get("params", {})
                 ours = params.get("threadId") == thread_id
+                if ours and method == "item/completed":
+                    kind = params["item"]["type"]
+                    counts = row["completed_item_types"]
+                    counts[kind] = counts.get(kind, 0) + 1
                 if ours and method == "item/tool/call":
                     # Calls that the model issues together must also run together.
                     task = asyncio.create_task(answer_call(event))
@@ -241,23 +287,48 @@ async def run_trial(rpc, send, receive, *, surface, tools, prompt, expected, mod
                 await rpc("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
         except Exception as exc:  # noqa: BLE001
             row["error"] += f" Interrupting it failed: {type(exc).__name__}."
-    row["success"] = row["status"] == "completed" and score(row["answer"], expected)
+    row["success"] = row["status"] == "completed" and scorer(row["answer"], expected)
     return row
 
 
-async def experiment(connection, rpc, send, receive, *, query, model, pairs, timeout):
-    upstream = RecordedUpstream(connection, query)
-    gateway = Gateway({"github": upstream}, {"github": ALLOWED})
+async def experiment(
+    connection,
+    rpc,
+    send,
+    receive,
+    *,
+    query,
+    model,
+    pairs,
+    timeout,
+    arm=None,
+    code_mode=False,
+    warehouse=False,
+):
+    if warehouse:
+        connector, allowed = "inventory", inventory.ALLOWED
+        upstream = RecordedUpstream(inventory.Inventory(), {}, allowed)
+        prompt, expected = inventory.PROMPT, inventory.EXPECTED
+        answer_schema, scorer = inventory.SCHEMA, inventory.score
+    else:
+        connector, allowed = "github", ALLOWED
+        upstream = RecordedUpstream(connection, query)
+        prompt = task_prompt(query)
+        answer_schema, scorer = ANSWER_SCHEMA, score
+    gateway = Gateway({connector: upstream}, {connector: allowed})
     await gateway.discover()
-    expected, _, _ = await direct(gateway, query)
-    require_failures(expected)
+    if not warehouse:
+        expected, _, _ = await direct(gateway, query)
+        require_failures(expected)
     rows = []
-    async with open_toolspan(upstream) as toolspan:
+    async with open_toolspan(upstream, connector=connector, allowed=allowed) as toolspan:
         surfaces = {
             "direct": (upstream, definitions(tool for _, tool in sorted(gateway.catalog.items()))),
             "toolspan": (toolspan, definitions((await toolspan.list_tools()).tools)),
         }
         for pair, mode in schedule(pairs):
+            if arm is not None and mode != arm:
+                continue
             surface, tools = surfaces[mode]
             upstream.reset()
             result = await run_trial(
@@ -266,16 +337,19 @@ async def experiment(connection, rpc, send, receive, *, query, model, pairs, tim
                 receive,
                 surface=surface,
                 tools=tools,
-                prompt=task_prompt(query),
+                prompt=prompt,
+                answer_schema=answer_schema,
+                scorer=scorer,
                 expected=expected,
                 model=model,
                 timeout=timeout,
+                code_mode=code_mode,
             )
             # Later runs reuse the model that the first thread resolved.
             model = result["model"]
             row = {
                 "pair": pair,
-                "mode": mode,
+                "mode": "codex_runner" if code_mode else mode,
                 **result,
                 "upstream_calls": dict(upstream.calls),
                 "upstream_rejections": upstream.rejections,
@@ -295,12 +369,18 @@ def positive(value: str) -> int:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model")
+    parser.add_argument("--arm", choices=(*ARMS, "codex_runner"))
+    parser.add_argument("--warehouse", action="store_true", help="Use the inventory fixture")
+
     parser.add_argument("--pairs", type=positive, default=2, help="Use an even number to balance")
     parser.add_argument("--timeout", type=positive, default=300, help="Seconds allowed per run")
     parser.add_argument("--live", action="store_true", help="Use GitHub instead of the fixture")
     parser.add_argument("--repo", default="github/github-mcp-server", help="Public, live runs only")
     parser.add_argument("--prs", type=int, choices=range(1, 9), default=2, help="Live runs only")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.live and args.warehouse:
+        parser.error("--warehouse cannot be combined with --live")
+    return args
 
 
 async def main(args, log_dir: str) -> None:
@@ -319,13 +399,26 @@ async def main(args, log_dir: str) -> None:
             model=args.model,
             pairs=args.pairs,
             timeout=args.timeout,
+            arm="direct" if args.arm == "codex_runner" else args.arm,
+            code_mode=args.arm == "codex_runner",
+            warehouse=args.warehouse,
         )
-        setup = {"upstream": "github_mcp" if args.live else "fixture", "effort": EFFORT}
+        setup = {
+            "upstream": "github_mcp" if args.live else "fixture",
+            "effort": EFFORT,
+            "task": "inventory" if args.warehouse else "pull_requests",
+        }
         print(json.dumps({**setup, "pairs": args.pairs, "summary": summary}, indent=2))
 
     # Each run may also spend up to ten seconds being interrupted.
     limit = 60 + 2 * args.pairs * (args.timeout + 10)
-    await probe(log_dir, github=args.live, experiment=compare, timeout=limit)
+    await probe(
+        log_dir,
+        github=args.live,
+        experiment=compare,
+        timeout=limit,
+        code_mode=args.arm == "codex_runner",
+    )
 
 
 if __name__ == "__main__":
