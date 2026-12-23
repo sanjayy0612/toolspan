@@ -8,7 +8,7 @@ import re
 import tomllib
 from contextlib import asynccontextmanager, closing, nullcontext
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
@@ -219,6 +219,7 @@ def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
         code: Annotated[str, Field(min_length=1, max_length=16384)],
         tool_ids: Annotated[list[str], Field(min_length=1, max_length=16)],
         ctx: Context,
+        call_report: Literal["failures", "full", "none"] = "failures",
     ) -> CallToolResult:
         """Run a synchronous JavaScript function body that calls tools and returns JSON.
 
@@ -231,15 +232,21 @@ def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
         invokeTools([{tool_id, arguments}]). Each reply is {ok: true, data} or
         {ok: false, error}. Check ok first. data is the tool's output, already parsed
         if it is JSON. All tools must share one connector.
-        The response includes the script result and a report of tool call outcomes.
+        call_report defaults to failures only. Use full for counts or none to omit it.
         A call that needs approval pauses the code until a person answers, then continues.
         """
         try:
             gateway, runner = ctx.request_context.lifespan_context
             await identify(ctx, gateway.approval_log)
             response = await runner.run(
-                code, tool_ids, approve=approver(ctx), include_call_report=True
+                code, tool_ids, approve=approver(ctx), include_call_report=call_report != "none"
             )
+            if call_report == "none":
+                response = {"result": response}
+            elif call_report == "failures":
+                failures = response.pop("call_report")["failures"]
+                if failures:
+                    response["call_report"] = {"failures": failures}
             return CallToolResult(content=[compact(response)])
         except GatewayError as exc:
             raise ToolError(str(exc)) from None

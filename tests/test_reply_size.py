@@ -93,3 +93,37 @@ def test_outline_spells_out_objects_that_share_a_name_but_not_fields():
     schema = {"oneOf": [{"properties": {"user": {"properties": f}}} for f in (first, second)]}
     assert "same as above" not in outline(schema)
     assert "extra" in outline(schema)
+
+
+@pytest.mark.parametrize(
+    ("mode", "failed", "report"),
+    [
+        ({}, False, None),
+        (
+            {},
+            True,
+            {"failures": [{"call": 1, "tool_id": LIST, "error": "The upstream call timed out."}]},
+        ),
+        ({"call_report": "none"}, True, None),
+        (
+            {"call_report": "full"},
+            False,
+            {"attempted": 1, "succeeded": 1, "failed": 0, "failures": []},
+        ),
+    ],
+)
+def test_workflow_report_modes(monkeypatch, mode, failed, report):
+    if failed:
+
+        async def timeout(self, name, arguments):
+            raise TimeoutError
+
+        monkeypatch.setattr(Upstream, "call_tool", timeout)
+    result = ask(
+        "run_workflow",
+        {"code": f'invokeTool("{LIST}", {{}}); return [];', "tool_ids": [LIST], **mode},
+    )
+    expected = {"result": []}
+    if report is not None:
+        expected["call_report"] = report
+    assert json.loads(texts(result)[0]) == expected
