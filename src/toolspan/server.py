@@ -2,18 +2,25 @@
 
 import argparse
 import asyncio
+import json
 import logging
 import re
 import tomllib
 from contextlib import asynccontextmanager, closing, nullcontext
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
-from mcp.types import ClientCapabilities, ElicitationCapability, RootsCapability
+from mcp.types import (
+    CallToolResult,
+    ClientCapabilities,
+    ElicitationCapability,
+    RootsCapability,
+    TextContent,
+)
 from pydantic import Field
 
 from toolspan.approval import ApprovalLog, Approver, SessionLog, describe
@@ -144,6 +151,28 @@ async def identify(ctx: Context, log: ApprovalLog | None) -> None:
     log.project = project
 
 
+def compact(value: object) -> TextContent:
+    """Encode without padding. The model pays for a reply again on every later turn."""
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return TextContent(type="text", text=text)
+
+
+def direct_reply(result: dict) -> CallToolResult:
+    """Pass upstream content through, adding structured output only if no text repeats it."""
+    reply = CallToolResult.model_validate(result)
+    data, reply.structuredContent = reply.structuredContent, None
+    if data is None:
+        return reply
+    for item in reply.content:
+        try:
+            if item.type == "text" and json.loads(item.text) == data:
+                return reply
+        except (ValueError, RecursionError):
+            continue
+    reply.content.append(compact(data))
+    return reply
+
+
 def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
     @asynccontextmanager
     async def lifespan(_server):
@@ -157,7 +186,7 @@ def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
         query: Annotated[str, Field(min_length=1, max_length=256)],
         ctx: Context,
         limit: Annotated[int, Field(ge=1, le=10)] = 5,
-    ) -> list[dict]:
+    ) -> CallToolResult:
         """Search the configured tool catalog and return matching tool IDs and input schemas.
 
         output_fields, when present, outlines the fields of the tool's JSON output.
@@ -166,11 +195,15 @@ def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
         An entry with a connector and an error means that connector's tools cannot be used now,
         so tools may be missing from the results.
         """
-        return await ctx.request_context.lifespan_context[0].search_tools(query, limit)
+        found = await ctx.request_context.lifespan_context[0].search_tools(query, limit)
+        return CallToolResult(content=[compact(entry) for entry in found])
 
     @server.tool()
-    async def invoke_tool(tool_id: str, arguments: dict, ctx: Context) -> dict:
-        """Call an authorized upstream tool by the exact ID returned by find_tools."""
+    async def invoke_tool(tool_id: str, arguments: dict, ctx: Context) -> CallToolResult:
+        """Call an authorized upstream tool by the exact ID returned by find_tools.
+
+        Best for one lookup. Request only the fields you need if the tool lets you choose.
+        """
         try:
             gateway = ctx.request_context.lifespan_context[0]
             await identify(ctx, gateway.approval_log)
@@ -179,31 +212,42 @@ def build_server(config_path: Path, *, connect=connect_gateway) -> FastMCP:
             raise ToolError(str(exc)) from None
         if result.get("isError"):
             raise ToolError(rejection_message(result))
-        return result
+        return direct_reply(result)
 
     @server.tool()
     async def run_workflow(
         code: Annotated[str, Field(min_length=1, max_length=16384)],
         tool_ids: Annotated[list[str], Field(min_length=1, max_length=16)],
         ctx: Context,
-    ) -> dict:
+        call_report: Literal["failures", "full", "none"] = "failures",
+    ) -> CallToolResult:
         """Run a synchronous JavaScript function body that calls tools and returns JSON.
 
-        Finish with a top-level return. Do not use async, await, or a wrapper function.
+        Use it to filter or combine several replies. List and read items in one script.
+        Return only what the answer needs, never whole replies. output_fields from
+        find_tools names the fields in data. Finish with a top-level return.
+        Do not use async, await, or a wrapper function.
         List every tool the code calls in tool_ids, using exact IDs from find_tools.
         Call one tool with invokeTool(toolId, args), or run calls in parallel with
-        invokeTools([{tool_id, arguments}]). Each reply is {ok: true, result} or
-        {ok: false, error}. Check ok first. Tool output is usually JSON text in
-        result.content[0].text. All tools must share one connector.
-        The response includes the script result and a report of tool call outcomes.
+        invokeTools([{tool_id, arguments}]). Each reply is {ok: true, data} or
+        {ok: false, error}. Check ok first. data is the tool's output, already parsed
+        if it is JSON. All tools must share one connector.
+        call_report defaults to failures only. Use full for counts or none to omit it.
         A call that needs approval pauses the code until a person answers, then continues.
         """
         try:
             gateway, runner = ctx.request_context.lifespan_context
             await identify(ctx, gateway.approval_log)
-            return await runner.run(
-                code, tool_ids, approve=approver(ctx), include_call_report=True
+            response = await runner.run(
+                code, tool_ids, approve=approver(ctx), include_call_report=call_report != "none"
             )
+            if call_report == "none":
+                response = {"result": response}
+            elif call_report == "failures":
+                failures = response.pop("call_report")["failures"]
+                if failures:
+                    response["call_report"] = {"failures": failures}
+            return CallToolResult(content=[compact(response)])
         except GatewayError as exc:
             raise ToolError(str(exc)) from None
 

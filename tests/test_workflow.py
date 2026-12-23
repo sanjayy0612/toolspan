@@ -187,7 +187,7 @@ def test_call_report_keeps_timeout_when_script_returns_empty_list():
                 "attempted": 3,
                 "succeeded": 2,
                 "failed": 1,
-                "failures": [{"tool_id": TOOL, "error": "The upstream call timed out."}],
+                "failures": [{"call": 3, "tool_id": TOOL, "error": "The upstream call timed out."}],
             },
         }
 

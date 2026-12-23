@@ -20,8 +20,56 @@ MAX_REFUSED_BATCHES = 16
 BATCH_OVERFLOW = (
     "The result does not fit in the workflow batch size limit. Request it in a smaller batch."
 )
+MAX_FIELD_NAMES = 500
+MAX_LISTED_FAILURES = 5
 NODE_REQUIRED = "Node.js 22.13 or later is required to run workflows."
 NODE_INVALID_OPTION = 9
+
+
+def field_names(result: dict) -> str:
+    """Name the fields of one reply's data, without any values, to help correct a script."""
+    data = result.get("structuredContent")
+    if data is None:
+        items = result.get("content", [])
+        try:
+            data = json.loads("\n".join(i["text"] for i in items if i.get("type") == "text"))
+        except (ValueError, RecursionError):
+            return "text"
+
+    def walk(value: object, depth: int) -> str:
+        if depth > 4:
+            return ""
+        if isinstance(value, dict):
+            names = list(value)[:50]
+            return "{" + ", ".join(name + walk(value[name], depth + 1) for name in names) + "}"
+        if isinstance(value, list):
+            # Optional fields can be missing from the first item.
+            rows = [row for row in value[:20] if isinstance(row, dict)]
+            merged = {key: field for row in reversed(rows) for key, field in row.items()}
+            order = dict.fromkeys(key for row in rows for key in row)
+            return "[" + (walk({key: merged[key] for key in order}, depth) if rows else "") + "]"
+        return ""
+
+    text = walk(data, 0) or type(data).__name__
+    return text if len(text) <= MAX_FIELD_NAMES else text[:MAX_FIELD_NAMES] + "..."
+
+
+def recovery_notes(call_report: dict, samples: dict[str, dict]) -> str:
+    """Say what a failed run learned, so that the model need not repeat calls to find out."""
+    notes = ""
+    if failures := call_report["failures"]:
+        listed = "; ".join(
+            f"call {row['call']} ({row['tool_id']}): {row['error']}"
+            for row in failures[:MAX_LISTED_FAILURES]
+        )
+        more = " and more" if len(failures) > MAX_LISTED_FAILURES else ""
+        notes += (
+            f"\n{len(failures)} of {call_report['attempted']} tool calls failed: {listed}{more}"
+        )
+    if samples:
+        shapes = "\n".join(f"{tool_id}: {field_names(r)}" for tool_id, r in samples.items())
+        notes += f"\nFields in reply.data:\n{shapes}"
+    return notes
 
 
 @dataclass
@@ -171,6 +219,7 @@ class WorkflowRunner:
             raise GatewayError("A workflow may use one connector.")
         approvals = None
         call_report = {"attempted": 0, "succeeded": 0, "failed": 0, "failures": []}
+        samples: dict[str, dict] = {}
         try:
             async with (
                 self._slot(),
@@ -182,7 +231,7 @@ class WorkflowRunner:
                 reusable = False
                 try:
                     result = await self._exchange(
-                        worker.process, code, allowed, approvals, call_report
+                        worker.process, code, allowed, approvals, call_report, samples
                     )
                     worker.completed_runs += 1
                     reusable = (
@@ -211,7 +260,7 @@ class WorkflowRunner:
                 f" Actions already approved and started in this run: "
                 f"{', '.join(approvals.approved)}. Check them before running it again."
             )
-        raise GatewayError(error)
+        raise GatewayError(error + recovery_notes(call_report, samples))
 
     async def _exchange(
         self,
@@ -220,6 +269,7 @@ class WorkflowRunner:
         allowed: frozenset[str],
         approvals: Approvals | None,
         call_report: dict,
+        samples: dict[str, dict],
     ) -> object:
         async def send(line: str) -> None:
             process.stdin.write(line.encode() + b"\n")
@@ -277,14 +327,19 @@ class WorkflowRunner:
             remaining -= len(calls)
             replies = await asyncio.gather(*(self._invoke(call, approvals) for call in calls))
             fitted = self._fit(replies)
-            call_report["attempted"] += len(calls)
             for call, outcome in zip(calls, replies, strict=True):
+                call_report["attempted"] += 1
                 if outcome["ok"]:
                     call_report["succeeded"] += 1
+                    samples.setdefault(call["tool_id"], outcome["result"])
                 else:
                     call_report["failed"] += 1
                     call_report["failures"].append(
-                        {"tool_id": call["tool_id"], "error": outcome["error"]}
+                        {
+                            "call": call_report["attempted"],
+                            "tool_id": call["tool_id"],
+                            "error": outcome["error"],
+                        }
                     )
             await send(f'{{"ok": true, "results": [{", ".join(fitted)}]}}')
         raise GatewayError("Workflow failed. Return a JSON value within the execution limits.")

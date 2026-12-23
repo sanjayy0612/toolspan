@@ -21,7 +21,7 @@ FAILURES = ("failure", "timed_out", "action_required", "startup_failure")
 SCRIPT = """
 function unpack(reply) {
   if (!reply.ok) throw new Error("Upstream call failed");
-  return JSON.parse(reply.result.content[0].text);
+  return reply.data;
 }
 const list = unpack(invokeTool(listId, query));
 const prs = (Array.isArray(list) ? list : list.pull_requests).slice(0, query.perPage);

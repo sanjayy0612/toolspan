@@ -43,7 +43,22 @@ const PRELUDE = `
 const invokeTools = (calls) => {
   const reply = JSON.parse(__broker(JSON.stringify(calls)));
   if (!reply.ok) throw new Error(reply.error);
+  for (const result of reply.results) {
+    // Not enumerable, so returning a whole reply does not repeat its output.
+    Object.defineProperty(result, "data", { configurable: true, get: () => __data(result) });
+  }
   return reply.results;
+};
+const __data = (reply) => {
+  if (!reply.ok) throw new Error(reply.error);
+  let value = reply.result.structuredContent;
+  if (value === undefined) {
+    value = (reply.result.content || [])
+      .filter((item) => item.type === "text").map((item) => item.text).join("\\n");
+    try { value = JSON.parse(value); } catch {}
+  }
+  Object.defineProperty(reply, "data", { value, writable: true });
+  return value;
 };
 const invokeTool = (tool_id, args) => invokeTools([{ tool_id, arguments: args }])[0];
 const __describe = (error) => {
