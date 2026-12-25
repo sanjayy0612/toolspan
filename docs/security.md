@@ -6,24 +6,18 @@ arguments, tool schemas, connector responses, and workflow results as untrusted
 data. The operator must control installed dependencies, connector configuration,
 and upstream credentials.
 
-| Boundary | Current control | Requirement for shared deployment |
-| --- | --- | --- |
-| Host to gateway | Local stdio with operator-provided configuration. | Authenticate each caller, authorize against their tenant, and cap ingress and queue size. |
-| Gateway to connector | Explicit read-tool allowlists, schema validation without remote reference retrieval, HTTPS connector URLs, and bounded call deadlines and results (see [Limits](#limits)). | Apply destination and redirect policy, validate resolved addresses, cap upstream response bytes during transport, and scope identity, caches, and quotas by tenant. |
-| Workflow to broker | One connector and an explicit run-scoped set of tools. Only the broker uses the connector session. | Keep policy checks on the broker side. Bind each request to its run and principal. Approve writes on normalized arguments before dispatch and reconcile ambiguous outcomes before retry. |
-| Guest to worker | QuickJS/WASM guest with bounded memory, stack, wall time, calls, and output. The guest receives a mediated call bridge. | Keep a separate OS isolation boundary around the worker. Deny network egress and unnecessary inherited descriptors, drop privileges, mount runtime dependencies read-only, and enforce host CPU, memory, and process limits. |
-| Run to run | Workers are leased exclusively. Each run uses a fresh QuickJS runtime and context. Successful workers are reused for up to 32 runs. Failed, timed-out, or cancelled runs retire their worker. | Partition pools by trust domain. Enforce worker and queue quotas, and monitor retained process memory and cleanup failures. |
-| Output to host | Tool and workflow data have output limits. Workflow errors are capped at about 500 characters and upstream error text at 1,000. Upstream error text is untrusted and labelled as an upstream rejection. Unexpected connector exceptions return a generic message, and only the exception type is logged. | Label content and provenance for downstream hosts. Log IDs, decisions and timings while omitting arguments, response bodies, workflow source, and secrets by default. |
+| Boundary | Current control |
+| --- | --- |
+| Host to gateway | Local stdio with operator-provided configuration. |
+| Gateway to connector | Explicit read-tool allowlists, schema validation without remote reference retrieval, HTTPS connector URLs, and bounded call deadlines and results (see [Limits](#limits)). |
+| Workflow to broker | One connector and an explicit run-scoped set of tools. Only the broker uses the connector session. |
+| Guest to worker | QuickJS/WASM guest with bounded memory, stack, wall time, calls, and output. The guest receives a mediated call bridge. |
+| Run to run | Workers are leased exclusively. Each run uses a fresh QuickJS runtime and context. Successful workers are reused for up to 32 runs. Failed, timed-out, or cancelled runs retire their worker. |
+| Output to host | Tool and workflow data have output limits. Workflow errors are capped at about 500 characters and upstream error text at 1,000. Upstream error text is untrusted and labelled as an upstream rejection. Unexpected connector exceptions return a generic message, and only the exception type is logged. |
 
 Node's permission flags reduce unintended access by trusted runtime code. The
-flags supplement QuickJS isolation. Use OS-enforced confinement before accepting
-untrusted workflows in a shared deployment. [Node permission model](https://nodejs.org/api/permissions.html)
-
-Codex provides a useful design precedent. The OS enforces capabilities, and
-approval rules decide when an action requires a human decision. Toolspan should
-make the same distinction at the broker, where the actual connector, tool, and
-arguments are known. An approved action should still run inside the normal
-isolation and resource budgets. [Codex sandbox and approval policies](https://learn.chatgpt.com/docs/sandboxing)
+flags supplement QuickJS isolation. Toolspan targets local, single-user use.
+[Node permission model](https://nodejs.org/api/permissions.html)
 
 ## Limits
 
@@ -32,7 +26,7 @@ Set limits in the optional `[limits]` table of `toolspan.toml`, or pass
 nonpositive values are rejected at startup.
 
 | Key | Default | When it is exceeded |
-| --- | --- | --- |
+| --- | --- |
 | `result_bytes` | 64 KiB | A direct `invoke_tool` call or the final workflow output fails. |
 | `guest_result_bytes` | 2 MiB | That call returns `{ok: false, error}` to the workflow. |
 | `guest_batch_bytes` | 4 MiB | Results are fitted in request order. Each one that does not fit becomes `{ok: false, error}`. The others are delivered. |
@@ -148,25 +142,10 @@ deleted, and reads are not recorded.
 
 ## Verification
 
-Verify that the guest has no host runtime APIs, scope violations prevent
-upstream dispatch, a denied batch cannot partially dispatch, timeouts retire
-the worker, and a subsequent run cannot see the previous guest's state. For
-shared deployments, verify the deployment's OS egress, filesystem, credential,
-and resource isolation independently from the application tests.
+Run the full test suite with loopback access for its local MCP fixture servers.
+Smoke-test the configured connectors in your host with least-privilege
+credentials. If you enable actions, verify that the host handles both allow
+and deny decisions.
 
-The scope of a read-only run is still important. A read query sends arguments
-to its connector, so separate connector credentials and enforce transfer policy
-before enabling cross-connector runs. A tool's name or self-declared
-annotations are hints. Configure authorizations explicitly and restrict the
-upstream credential to the intended operation set.
-
-The worker leases are exclusive because the QuickJS ASYNCIFY module supports
-only one suspended host operation at a time. The bridge sends one batch at a
-time. The trusted broker can overlap the upstream requests in that batch after
-checking the entire batch. The worker acknowledges completion only after the
-guest is disposed. [QuickJS ASYNCIFY module](https://github.com/justjake/quickjs-emscripten/blob/main/doc/quickjs-emscripten/classes/QuickJSAsyncWASMModule.md)
-
-An explicit broker with denied guest egress is also the pattern used in
-Cloudflare's Dynamic Workers. For remote Toolspan deployments, keep the
-gateway-facing identity separate from each upstream credential and validate
-credentials for the intended resource. [Cloudflare worker egress control](https://developers.cloudflare.com/dynamic-workers/usage/egress-control/) · [MCP security practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)
+Read queries send arguments to the connector. Configure the allowlist explicitly
+and scope the upstream credential to the intended operations.

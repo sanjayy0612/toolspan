@@ -31,7 +31,3 @@ For a live integration, call `verify(fetch)` in
 answer its JSON-line requests. For each request, call the host's authorized
 `list_labels` tool and respond with `{"labels":[{"name":"INBOX"},{"name":"UNREAD"}]}`
 only if those labels were actually present. Leave credentials inside the host.
-
-A follow-up Gmail benchmark can use synthetic emails or an explicitly selected
-read-only test slice with a search, a bounded set of thread reads, and a
-structured summary. A single label lookup is an interoperability check.

@@ -11,6 +11,12 @@ read_tools = ["list_pull_requests", "pull_request_read"]
 # ask_tools = ["merge_pull_request"]
 headers = { "X-MCP-Readonly" = "true", "X-MCP-Toolsets" = "pull_requests" }
 
+# Optional documentation lookup. Forward CONTEXT7_API_KEY through your MCP host.
+# [connectors.context7]
+# url = "https://mcp.context7.com/mcp"
+# token_env = "CONTEXT7_API_KEY"
+# read_tools = ["resolve-library-id", "query-docs"]
+
 # Optional. These are the defaults. Omit any key to keep its default.
 # [limits]
 # result_bytes = 65536            # Direct result or final workflow output sent to the model
