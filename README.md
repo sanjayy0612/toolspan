@@ -141,6 +141,25 @@ Put tools that change data in `ask_tools` and use a host that can show approval
 prompts. The host must return an explicit approval for each call.
 [Security boundaries, limits, and approval setup](docs/security.md).
 
+## Benchmark
+
+On a pinned four-PR GitHub fixture, four Codex runs per path gave these results.
+
+| | Direct MCP tools | Toolspan |
+| --- | ---: | ---: |
+| Correct answers | 4 of 4 | 4 of 4 |
+| Median total tokens | 33,818 | 9,782 |
+
+Toolspan used **71% fewer median total tokens** in this comparison. One run
+used 2.4× the direct-path total after a workflow failed and the agent retried
+with individual calls. Eight later Toolspan-only runs with shorter replies
+and clearer workflow guidance had a median of **5,328 tokens**.
+
+These measurements cover one task and include model input and output.
+Use direct calls for simple lookups. The fixture benchmark can be run with
+`uv run --locked python -m benchmarks.codex_model --pairs 4`. It consumes
+Codex model usage.
+
 ## Development
 
 ```sh
