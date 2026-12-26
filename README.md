@@ -2,28 +2,40 @@
 
 <h1 align="center">Toolspan</h1>
 
-<p align="center"><strong>One workflow call. Many MCP tools. One answer.</strong></p>
+<p align="center"><strong>A pluggable MCP execution layer for agents</strong></p>
 
-Toolspan is a local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for coding agents and Python applications. It runs a JavaScript function body that can call upstream tools, combine their results, and return the JSON the agent needs.
+Toolspan gives an agent one interface for discovering tools, making a single [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) call, and running a multi-step workflow. Connect Toolspan to an MCP-capable agent as a local server, or embed its Python executor in an agent you build.
 
-Ask your agent **“Which open pull requests have failing checks?”** With Toolspan, the agent can list PRs, fetch their checks in parallel, and return the failures in one workflow call. Each upstream request still runs. The intermediate replies stay within the workflow unless it chooses to return them. For one lookup, call the tool directly.
+| What the agent needs | Toolspan interface |
+| --- | --- |
+| Find an available tool and its argument schema | `find_tools` |
+| Fetch one pull request | `invoke_tool` |
+| Find which open pull requests have failing checks | `run_workflow` |
 
-[Quick start](#quick-start) · [Architecture](#architecture) · [Tool reference](#tool-reference) · [Connectors](#connectors) · [Security](#security) · [Benchmark](#benchmark) · [Development](#development)
+In the workflow example, JavaScript lists the pull requests, fetches their checks in parallel, and returns the failures in one agent-facing call. Each upstream request still runs. Intermediate replies stay local unless the workflow returns them. A workflow can branch on those replies and can use tools from one connector per run.
+
+[Quick start](#quick-start) · [Embed in an agent](#embed-in-a-python-agent) · [Architecture](#architecture) · [Tool reference](#tool-reference) · [Connectors](#connectors) · [Security](#security) · [Benchmark](#benchmark) · [Development](#development)
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Agent["AI agent or MCP host"] <-->|MCP over stdio| Server["Python MCP server"]
-    Server <-->|Discovery and direct calls| Gateway["Python gateway<br/>Catalog, allowlist, validation, approvals"]
-    Server <-->|Workflow body and JSON result| Runner["Workflow runner<br/>Worker lifecycle and budgets"]
+    Agent["MCP-capable agent"] <-->|MCP over stdio| Server["Toolspan MCP server"]
+    App["Python agent or application"] <-->|Python API| Embed["Toolspan embedded executor"]
+    Server <-->|Discover and invoke| Gateway["Gateway<br/>Catalog, validation, approvals"]
+    Embed <-->|Discover and invoke| Gateway
+    Server <-->|Run workflow| Runner["Workflow runner"]
+    Embed <-->|Run workflow| Runner
     Runner <-->|Local JSON messages| Guest["Node worker<br/>QuickJS / WASM context"]
     Runner <-->|Mediated tool requests| Gateway
-    Gateway <-->|Dispatch and replies| Connector["Connector session"]
-    Connector <-->|Streamable HTTP over HTTPS| Tools["Upstream MCP server"]
+    Gateway <-->|Dispatch and replies| Connector["Upstream MCP session or host dispatcher"]
 ```
 
-The **server** exposes three MCP tools. The **gateway** loads the allowlisted catalog and checks each call before dispatch. The **workflow runner** leases a Node worker for the run and mediates requests from its fresh QuickJS context. The **connector** owns the upstream MCP session. In embedded mode, the Python application supplies its own initialized session or dispatcher.
+Both entry points use the same gateway and workflow runner. The gateway
+validates tool arguments, enforces the allowlist, and requests approval for
+actions that require it. The workflow runner executes JavaScript in a fresh
+QuickJS context. Standalone Toolspan owns its HTTPS upstream sessions. An
+embedded application supplies its own initialized sessions or dispatcher.
 
 ## Quick start
 
@@ -39,7 +51,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 winget install --id=astral-sh.uv -e
 ```
 
-Open a new shell if the installer updated your PATH. Run these commands on macOS, Linux, or Windows. If the repository is private, authenticate with GitHub first.
+Open a new shell if the installer updated your PATH. Run these commands on macOS, Linux, or Windows.
 
 ```sh
 git clone https://github.com/sanjayy0612/toolspan.git
@@ -48,7 +60,7 @@ uv sync --locked
 npm ci --prefix src/toolspan/worker
 ```
 
-Create your local config on the first setup.
+To plug Toolspan into an MCP host, create a local config for the GitHub example. If your Python agent already owns its upstream connections, go to [Embed in a Python agent](#embed-in-a-python-agent).
 
 ```sh
 # macOS / Linux
@@ -146,6 +158,30 @@ discovery reports an unavailable connector, check the forwarded environment
 variable name, credential permissions, and endpoint. Restart the host after
 changing its environment. In Claude Code, approve the project MCP server
 when prompted.
+
+## Embed in a Python agent
+
+Use `open_executor()` to expose discovery, direct calls, and workflows inside
+your agent. Your application supplies an initialized MCP session and controls
+its lifecycle. This example borrows a GitHub session that your host has already
+opened.
+
+```python
+from toolspan.embedded import open_executor
+
+allowed = {"github": frozenset({"list_pull_requests", "pull_request_read"})}
+async with open_executor({"github": host_session}, allowed) as executor:
+    tools = await executor.gateway.search_tools("pull request")
+    # For a single call:
+    result = await executor.gateway.invoke_tool(tool_id, arguments)
+    # For a workflow:
+    result = await executor.run(workflow_code, workflow_tool_ids)
+```
+
+Use discovery to choose an allowlisted tool ID and its arguments. Pass the
+JavaScript body and declared tool IDs for the workflow path. If your host
+already routes tool calls through an authorization layer, use `HostConnection`
+to supply catalog and dispatch callbacks. [Python integration guide](docs/host-integration.md)
 
 ## Tool reference
 
@@ -270,8 +306,6 @@ flowchart LR
 | GitHub | The example config allows listing pull requests and reading their details and checks. |
 | Context7 | Uncomment the optional section in [the example config](toolspan.example.toml), set `CONTEXT7_API_KEY`, and forward it through your MCP host if required. Use public documentation queries. |
 | Gmail | Use an authorized host-owned dispatcher with the Python embedded executor. Start with the [read-only label probe](docs/gmail-compatibility.md). |
-
-[Embed Toolspan in a Python application](docs/host-integration.md).
 
 Standalone connectors use HTTPS Streamable HTTP endpoints. Add a named
 `[connectors.<name>]` table with a URL and explicit `read_tools`. Add
