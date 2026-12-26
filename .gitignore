@@ -8,3 +8,7 @@ toolspan.toml
 dist/
 
 node_modules/
+
+/CONTEXT.md
+/context.md
+/docs/research/hcu-integration.md

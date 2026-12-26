@@ -346,6 +346,35 @@ Codex model usage.
 
 [Benchmark runner](benchmarks/codex_model.py) · [Pinned fixture](benchmarks/pinned_prs.py)
 
+### macOS desktop automation prototype
+
+A local prototype used Toolspan's embedded executor with Microsoft's Hybrid
+Computer Use (HCU) server over stdio. HCU read and operated a disposable macOS
+app. A prewritten Toolspan workflow used the app's state to decide whether to
+request approval for a change, skip it, or stop for review. It verified
+changes locally and returned only the outcome to the model.
+
+On a MacBook Air M2, `gpt-6.2-sol` at low effort ran three matched cases.
+Both paths used native HCU action batches for writes.
+
+| | Direct HCU | Toolspan + HCU |
+| --- | ---: | ---: |
+| Verified outcomes | 3 of 3 | 3 of 3 |
+| Total model tokens (input + output) | 3,501 | 1,754 |
+| Model-visible tool calls | 7 | 3 |
+| HCU calls | 9 | 9 |
+
+Toolspan used **about 50% fewer model tokens** across these three cases. The
+prototype used one disposable app, a prewritten workflow, and scripted
+approvals. Interactive approvals, concurrent desktop use, and cancellation
+remain unverified. [HCU source](https://github.com/microsoft/Hybrid-Computer-Use/tree/3dce91a97018837ea4bf5522924e6851ec2cb4a0) · [Toolspan embedded API](docs/host-integration.md)
+
+A follow-up used `gpt-6-luna` at low effort on a new disposable app and
+counted the tokens spent generating each workflow. Direct HCU passed all
+three cases. The generated Toolspan workflows passed one of three and used
+27% more tokens in the one case both paths passed. This test did not establish
+token savings for newly generated workflows.
+
 ## Development
 
 | Path | Responsibility |
